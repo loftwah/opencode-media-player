@@ -1,8 +1,28 @@
 {
   "name": "opencode-media-player",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
-  "exports": {"./gui-experimental": "./gui/plugin.toml"},
-  "scripts": {"test": "node --test", "typecheck": "tsc -p gui/tsconfig.json"},
-  "devDependencies": {"@opencode/plugin": "2.6.0", "typescript": "5.9.3"}
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc -p gui/tsconfig.json"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.0",
+    "typescript": "5.9.3"
+  },
+  "description": "Maestro Music Player for OpenCode Rune. Queue local MP3s and reveal the exact file in Finder.",
+  "author": "Dean Lofts",
+  "homepage": "https://maestro.loftwah.com/",
+  "repository": "github:loftwah/opencode-media-player",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "maestro",
+    "music-player",
+    "mp3",
+    "rune"
+  ]
 }

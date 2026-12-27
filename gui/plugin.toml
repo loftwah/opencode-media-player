@@ -1,8 +1,8 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "media-player"
-name = "Media Player"
-version = "0.1.0"
+name = "Maestro Music Player"
+version = "1.0.0"
 contract = "1.20"
-description = "Listen to MP3s while you work in OpenCode."
+description = "Play workspace MP3s, queue takes and reveal the exact file in Finder."
 capabilities = []
 entry = "init.js"
