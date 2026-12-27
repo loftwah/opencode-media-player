@@ -957,6 +957,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (old) old.Kill()
   }
   async function refresh() {
+    if (!opened || Layout.PanelState?.("player", routed) === "closed") return
     disposeSearch()
     page = 0
     sheet = 0
@@ -2930,6 +2931,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         return line("Open a local workspace to browse media.")
       }
+      // Rune can render the outgoing pane again during a close transition.
+      // Never let that draw recreate the supervised worker or hydrate a queue.
+      if (!opened && (props.active === false || Layout.PanelState?.("player", props.sessionId) === "closed"))
+        return null
       if (root !== props.directory || !opened) {
         opened = true
         cancelPlaybackIntent()

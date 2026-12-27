@@ -187,3 +187,12 @@ test("remote projects never spawn a local index or media helper", async () => {
   h.commands.next()
   assert.equal(calls, 0)
 })
+
+test("a final render after tab closure does not restart the folder worker", async () => {
+  const { h, programs } = await index()
+  h.close()
+  h.services.Layout.PanelState = () => "closed"
+  h.draw()
+  await tick()
+  assert.deepEqual(programs, ["/usr/bin/python3"])
+})

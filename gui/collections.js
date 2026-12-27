@@ -6,7 +6,7 @@ extensions=set(json.loads(sys.argv[2]))
 def regular(path):
     if path.startswith(("//","/net/","/Network/")): return False
     if any(x.startswith(".") for x in path.split("/")): return False
-    if path.startswith("/tmp/"): path="/private"+path
+    if sys.platform=="darwin" and path.startswith("/tmp/"): path="/private"+path
     return os.path.realpath(path)==path and os.path.isfile(path)
 if not source.lower().endswith((".m3u",".m3u8")) or not regular(source):
     sys.exit(1)
@@ -420,7 +420,7 @@ function collections(api) {
 // Never let a symlink or a directory disguised as media select an application.
 const openLocal = `import os, sys
 target,mode=sys.argv[1:]
-if target.startswith("/tmp/"): target="/private"+target
+if sys.platform=="darwin" and target.startswith("/tmp/"): target="/private"+target
 if os.path.realpath(target)!=target: sys.exit(1)
 args=["/usr/bin/open"]
 if mode=="directory":
