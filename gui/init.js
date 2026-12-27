@@ -5,7 +5,8 @@ const bridge = require("./bridge.js")
 const name = (path) => path.split("/").pop()
 const title = (path) => name(path).slice(0, name(path).lastIndexOf(".")).split("_").join(" ")
 const folder = (path) => path.slice(0, path.lastIndexOf("/") + 1).slice(0, -1) || "Workspace"
-const clock = (seconds) => Math.floor(seconds / 60) + ":" + ("0" + Math.floor(seconds % 60)).slice(-2)
+const clock = (seconds) =>
+  Math.floor(seconds / 60) + ":" + ("0" + Math.floor(seconds % 60)).slice(-2)
 const mp3 = (path) =>
   path &&
   path.toLowerCase().endsWith(".mp3") &&
@@ -21,7 +22,8 @@ const groups = {
   Images: "png jpg jpeg webp gif avif heic bmp tif tiff svg",
   MIDI: "mid midi",
 }
-for (const kind of Object.keys(groups)) for (const ext of groups[kind].split(" ")) formats[ext] = kind
+for (const kind of Object.keys(groups))
+  for (const ext of groups[kind].split(" ")) formats[ext] = kind
 const extension = (path) => name(path).split(".").pop().toLowerCase()
 const kindOf = (path) => formats[extension(path)]
 const safe = (path) =>
@@ -45,18 +47,74 @@ function messageHints(text) {
   const raw = text.slice(0, 24000).toLowerCase()
   const words = raw.match(/[a-z0-9]+/g) || []
   const takes = [...new Set(words.filter((w) => /^[a-z]\d{1,3}$/.test(w)))].slice(0, 24)
-  const names = [
-    ...new Set((raw.match(/[^\/\s\u0060"'<>()[\]|]+\.[a-z0-9]{2,5}\b/g) || []).filter(supported)),
-  ].slice(0, 30)
+  const paths = []
+  const names = []
+  const add = (value) => {
+    let path = clean(value)
+      .replace(/^file:\/\//, "")
+      .replace(/^\.\//, "")
+    try {
+      path = decodeURIComponent(path)
+    } catch {}
+    if (!supported(path) || path.length > 1200) return
+    if (path.includes("/") && !paths.includes(path) && paths.length < 30) paths.push(path)
+    if (names.length < 40 && !names.includes(name(path))) names.push(name(path))
+  }
+  for (const item of raw.match(/\]\([^)\n]+\)|["'`<][^"'`<>\n]+["'`>]/g) || [])
+    add(item.slice(item.startsWith("](") ? 2 : 1, -1))
+  for (const item of raw.match(/[^\s`"'<>()[\]|]+\.[a-z0-9]{2,5}\b/g) || []) add(item)
+  // Unquoted names with spaces can begin anywhere in a sentence.
+  // Keep bounded suffixes, and prefer a full folder match over a bare name.
+  for (const line of raw.split(/[\n,;|]/)) {
+    if (!line.includes(".") || names.length >= 35) continue
+    const tokens = line.trim().split(/\s+/)
+    for (let i = 1; i < tokens.length; i++) {
+      if (!supported(tokens[i]) || tokens[i].includes("/")) continue
+      for (let j = Math.max(0, i - 7); j < i; j++) {
+        const candidate = tokens.slice(j, i + 1).join(" ")
+        if (
+          !/["'`<>()[\]]/.test(candidate) &&
+          !tokens[j].includes("://") &&
+          !tokens[i].includes("/")
+        )
+          add(candidate)
+      }
+      if (names.length >= 35) break
+    }
+  }
+  for (const item of raw.match(/\b(?:take|version)\s*\d{1,3}\b/g) || []) {
+    const key = item.replace(/\s/g, "")
+    if (!takes.includes(key)) takes.push(key)
+  }
   const stop =
     "this that with from were have your here they their into what where then these those been there just file files audio video image media".split(
       " ",
     )
   return {
-    takes,
-    names,
+    takes: takes.slice(0, 24),
+    paths: paths.slice(0, 30),
+    names: names.slice(0, 40),
     words: [...new Set(words.filter((w) => w.length >= 4 && !stop.includes(w)))].slice(0, 180),
   }
+}
+
+function messageText(parts, nested = false) {
+  if (!Array.isArray(parts)) return ""
+  return parts
+    .slice(-80)
+    .map((p) => {
+      if (p?.type === "text" && typeof p.text === "string") return p.text.slice(-6000)
+      if (p?.type === "file" && typeof p.filename === "string") return '"' + p.filename + '"'
+      if (!nested && p?.type === "tool" && p.state?.status === "completed")
+        return (
+          messageText(p.state.content, true).slice(-2000) ||
+          String(p.state.output || "").slice(-2000)
+        )
+      return ""
+    })
+    .join("\n")
+    .trim()
+    .slice(-24000)
 }
 
 function mix(paths) {
@@ -73,7 +131,8 @@ function mix(paths) {
 // Each frame carries a fixed number of samples but can have a different bit rate.
 function analyse(bytes) {
   const offsets = []
-  const big = (p, base) => ((bytes[p] * base + bytes[p + 1]) * base + bytes[p + 2]) * base + bytes[p + 3]
+  const big = (p, base) =>
+    ((bytes[p] * base + bytes[p + 1]) * base + bytes[p + 2]) * base + bytes[p + 3]
   let at = 0,
     art = null,
     seconds = 0
@@ -94,7 +153,10 @@ function analyse(bytes) {
           for (let j = p + 11; j < Math.min(end - 3, p + 1024); j++) {
             if (
               (bytes[j] === 255 && bytes[j + 1] === 216 && bytes[j + 2] === 255) ||
-              (bytes[j] === 137 && bytes[j + 1] === 80 && bytes[j + 2] === 78 && bytes[j + 3] === 71)
+              (bytes[j] === 137 &&
+                bytes[j + 1] === 80 &&
+                bytes[j + 2] === 78 &&
+                bytes[j + 3] === 71)
             ) {
               art = bytes.slice(j, end)
               break
@@ -170,6 +232,7 @@ module.exports = plugin.defineWindow((ctx) => {
     redraw()
   }
   const prefs = Store.Value("media-browser-v2", {
+    metadata: false,
     recent: [],
     depth: true,
     types: [],
@@ -181,6 +244,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let options = prefs.Get(),
     directory = "",
     worker = null,
+    revisions = new Map(),
     details = new Map(),
     total = 0,
     counts = {},
@@ -209,14 +273,393 @@ module.exports = plugin.defineWindow((ctx) => {
     touch({ recent })
     locations.Set({ ...locations.Get(), [root]: dir })
   }
-  function changeFolder(dir) {
+  const bookmarks = Store.Value("maestro-places", [])
+  const searches = Store.Value("maestro-search", { saved: [], recent: [] })
+  const additions = Store.Value("maestro-added", [])
+  const sessions = Store.SessionValue?.("maestro-outputs", [])
+  let back = [],
+    forward = [],
+    allPlaces = false,
+    focusRow = -1,
+    page = 0,
+    grid = false,
+    sheet = 0,
+    paneWidth = 320
+  let scope = "",
+    relatedPath = "",
+    onlyPaths = null,
+    pendingList = null,
+    analysisStatus = "",
+    routed = ""
+  const roots = () => (allPlaces ? bookmarks.Get().filter((p) => p !== directory) : [])
+  const resultPath = (p) => localPath(p.startsWith("/") ? p : directory + "/" + p)
+  const rememberQuery = () => {
+    const text = filter.Text().trim()
+    if (!text || text.startsWith("/") || text.length > 300) return
+    const state = searches.Get()
+    searches.Set({
+      ...state,
+      recent: [text, ...state.recent.filter((x) => x !== text)].slice(0, 12),
+    })
+  }
+  let batchId = 0,
+    intent = 0,
+    takeA = "",
+    takeB = ""
+  function cancelPlaybackIntent() {
+    pendingList = null
+    playAfter = -1
+    ++pathRequest
+    ++intent
+  }
+  function withResults(callback, kind = null) {
+    if (!opened) return
+    if (
+      !worker ||
+      tab !== "Library" ||
+      (!scanning && !page && total <= tracks.length && resolved === scan)
+    )
+      return callback(matches().slice())
+    if (pendingList) return
+    pendingList = { id: --batchId, paths: [], callback }
+    sendQuery(batchId, 0, kind)
+    redraw()
+  }
+  function related(path) {
+    const target = absolute(path)
+    const same = target.startsWith(directory + "/") && options.depth
+    if (!same) {
+      directory = folder(target)
+      allPlaces = false
+    }
+    resetView()
+    touch({ types: [], ext: "", depth: true })
+    relatedPath = target
+    scope = "Related to " + name(path)
+    if (same) search()
+    else refresh()
+  }
+  function applyQuery(text, settings = null) {
+    resetView()
+    touch({
+      types: settings?.types || [],
+      ext: settings?.ext || "",
+      order: settings?.order || "Newest",
+    })
+    label = settings?.label || ""
+    filter.SetText(text)
+    search()
+  }
+  async function searchMenu() {
+    const state = searches.Get()
+    const query = filter.Text().trim()
+    const id = await menu("Searches", [
+      { id: "save", title: "Save current search…" },
+      ...state.saved.map((s, i) => ({ id: "s" + i, title: "★ " + s.title })),
+      ...state.recent.map((s, i) => ({ id: "r" + i, title: s })),
+      { id: "meta", title: (options.metadata ? "✓ " : "") + "Index media metadata" },
+      { id: "help", title: "Search examples…" },
+      { id: "clear", title: "Clear recent searches and folders" },
+      { id: "forget", title: "Remove a saved search…" },
+      { id: "history", title: "Clear playback history and player cache…" },
+      { id: "session", title: "Forget session output history…" },
+      { id: "erase", title: "Clear project library data…" },
+    ])
+    if (!id) return
+    if (id === "save") {
+      const title = await ctx.services.Dialog.PromptAsync({
+        title: "Save a smart playlist",
+        initial: query || label || options.ext || options.types.join(", "),
+      })
+      if (title?.trim())
+        searches.Set({
+          ...state,
+          saved: [
+            {
+              title,
+              text: query,
+              label,
+              types: options.types,
+              ext: options.ext,
+              order: options.order,
+            },
+            ...state.saved.filter((s) => s.title !== title),
+          ].slice(0, 50),
+        })
+    } else if (id === "meta") {
+      touch({ metadata: !options.metadata })
+      search()
+    } else if (id === "clear") {
+      searches.Set({ ...state, recent: [] })
+      touch({ recent: [] })
+    } else if (id === "session") {
+      const sid = routed
+      if (
+        sid &&
+        (await ctx.services.Dialog.ConfirmAsync({
+          title: "Forget session outputs?",
+          body: "Clear this session’s remembered file paths and the recent additions list. Rune may report them again.",
+        }))
+      ) {
+        sessions.Set(sid, [])
+        generated.Set(sid, [])
+        additions.Set([])
+        applyQuery("")
+      }
+    } else if (id === "erase") {
+      const before = root
+      if (
+        (await ctx.services.Dialog.ConfirmAsync({
+          title: "Clear the library for " + name(root) + "?",
+          body: "Remove this project’s playlists, ratings, notes, categories, play counts, favourites, recent tracks and queue. Files, shared tags and pins stay in place.",
+          confirmLabel: "Clear library",
+          destructive: true,
+        })) &&
+        opened &&
+        before === root
+      ) {
+        stop()
+        catalog.clearProject()
+        resetCollections()
+        likes = []
+        recent = []
+        queue = []
+        index = -1
+        takeA = takeB = ""
+        save()
+        changeFolder(root)
+      }
+    } else if (id === "history") {
+      if (
+        await ctx.services.Dialog.ConfirmAsync({
+          title: "Clear recent tracks and player cache?",
+          body: "Your files, tags and playlists stay in place.",
+        })
+      ) {
+        recent = []
+        catalog.clearCounts()
+        clearPlayerData()
+        save()
+      }
+    } else if (id === "forget") {
+      const choice = await menu(
+        "Searches",
+        state.saved.map((s, i) => ({ id: "d" + i, title: s.title })),
+      )
+      if (choice)
+        searches.Set({ ...state, saved: state.saved.filter((_, i) => choice !== "d" + i) })
+    } else if (id === "help") {
+      const text = await menu(
+        "Searches",
+        [
+          "type:audio modified:today",
+          "ext:flac",
+          "size:>10mb",
+          "tag:master",
+          "duration:>3m",
+          "bpm:120-140",
+          "duplicate:name",
+          "duplicate:size",
+        ].map((s) => ({ id: s, title: s })),
+      )
+      if (text) applyQuery(text)
+    } else {
+      const i = Number(id.slice(1))
+      if (id.startsWith("s")) applyQuery(state.saved[i].text, state.saved[i])
+      else applyQuery(state.recent[i])
+    }
+  }
+  function captureDiff(session, base, diff) {
+    if (!sessions || !session || !base || !Array.isArray(diff)) return
+    const paths = diff
+      .filter((d) => d.status === "added" && supported(d.file))
+      .map((d) => (d.file.startsWith("/") ? d.file : base + "/" + d.file))
+      .filter((p) => p.startsWith(base + "/"))
+    if (!paths.length) return
+    const old = sessions.Get(session)
+    sessions.Set(session, [...new Set([...paths, ...old])].slice(0, 1000))
+    additions.Set([...new Set([...paths, ...additions.Get()])].slice(0, 1500))
+    if (opened && routed === session && paths.some((p) => !old.includes(p))) {
+      if (onlyPaths && scope !== "Generated in this session") {
+        onlyPaths = scope === "Added in this session" ? sessions.Get(session) : additions.Get()
+        search()
+      } else {
+        message = "Session added " + name(paths[0])
+        redraw()
+      }
+    }
+  }
+  const server = ctx.services.Server
+  server?.OnEvent("session.diff", { server: "local" }).Connect((e) => {
+    const data = e.data?.properties || e.data?.data || e.data
+    if (data?.sessionID)
+      captureDiff(data.sessionID, e.directory || Sessions.Get(data.sessionID)?.directory, data.diff)
+  })
+  const generated = Store.SessionValue?.("maestro-generated", [])
+  function captureAssets(sid, assets) {
+    if (!generated || !sid || !Array.isArray(assets)) return
+    const files = assets
+      .filter(
+        (a) =>
+          a.sessionID === sid &&
+          a.source === "generated" &&
+          a.environmentID === "local" &&
+          supported(a.path) &&
+          a.path.startsWith("/"),
+      )
+      .map((a) => a.path)
+    if (!files.length) return
+    generated.Set(sid, [...new Set([...files, ...generated.Get(sid)])].slice(0, 1000))
+    additions.Set([...new Set([...files, ...additions.Get()])].slice(0, 1500))
+    if (opened && routed === sid) {
+      if (scope === "Generated in this session" || scope === "Recent session additions") {
+        onlyPaths = scope === "Generated in this session" ? generated.Get(sid) : additions.Get()
+        search()
+      } else {
+        message = "Generated · " + name(files[0])
+        redraw()
+      }
+    }
+  }
+  server?.OnEvent("session.asset.", { server: "local" }).Connect((e) => {
+    const data = e.data?.properties || e.data?.data || e.data
+    if (data?.asset) captureAssets(data.sessionID, [data.asset])
+  })
+  async function replyText(session, id) {
+    const single = async () => {
+      const msg = await localData(session, "/message/" + server.EncodeUri(id))
+      return messageText(msg?.content || msg?.parts)
+    }
+    // A Rune footer can identify the first step of an entire assistant turn.
+    // Stop at the next user prompt and never combine different turns.
+    const list = await localData(session, "/message?order=desc&limit=40")
+    if (!Array.isArray(list)) return single()
+    const chronological = list.slice().reverse()
+    const index = chronological.findIndex((m) => m.id === id)
+    if (index < 0) return single()
+    let begin = index
+    while (begin > 0 && chronological[begin - 1].type === "assistant") begin--
+    const parts = []
+    for (let i = begin; i < chronological.length; i++) {
+      const next = chronological[i]
+      if (next.type === "user" || next.type === "compaction") break
+      if (next.type === "assistant") parts.push(messageText(next.content))
+    }
+    return parts.join("\n").trim().slice(-24000) || single()
+  }
+  async function localData(session, path, experimental = false) {
+    if (!server?.IsLocal() || !session || session.id !== Sessions.Routed()?.id) return
+    try {
+      const res = await server.RequestAsync(
+        "GET",
+        (experimental ? "/api/experimental/session/" : "/api/session/") +
+          server.EncodeUri(session.id) +
+          path,
+        undefined,
+        { directory: session.directory, timeout: 5 },
+      )
+      if (res.ok && session.id === Sessions.Routed()?.id) return res.json?.data || res.json
+    } catch {}
+  }
+  async function discover() {
+    const entries = [
+      ["collection:generated", "Likely generated files"],
+      ["generated", "Generated in this session"],
+      ["session", "Added in this session"],
+      ["recent", "Recent session additions"],
+      ["", "Recently modified"],
+      ["modified:today", "Today"],
+      ["modified:week", "This week"],
+      ["added:week", "Recently added on disk"],
+      ["duplicate:name", "Same filename"],
+      ["duplicate:size", "Same size"],
+      ...[
+        "masters",
+        "renders",
+        "artwork",
+        "samples",
+        "stems",
+        "previews",
+        "exports",
+        "alternates",
+      ].map((s) => ["collection:" + s, "Likely " + s]),
+    ]
+    const choice = await menu(
+      "Discover",
+      entries.map(([_, title], i) => ({ id: "c" + i, title })),
+    )
+    if (!choice) return
+    const [text, title] = entries[Number(choice.slice(1))]
+    if (text !== "session" && text !== "recent" && text !== "generated") {
+      applyQuery(text)
+      return
+    }
+    const session = Sessions.Routed()
+    const project = root
+    const diff = await localData(session, "/diff?context=0")
+    const assets = await localData(session, "/asset?source=generated&order=desc&limit=200", true)
+    if (!opened || !session || project !== root || Sessions.Routed()?.id !== session.id) return
+    captureDiff(session.id, session.directory, diff)
+    captureAssets(session.id, assets)
+    resetView()
+    scope = title
+    onlyPaths =
+      text === "generated"
+        ? generated.Get(session.id)
+        : text === "session"
+          ? sessions.Get(session.id)
+          : additions.Get()
+    const reuse = directory === root && options.depth && allPlaces === (text === "recent")
+    directory = root
+    allPlaces = text === "recent"
+    touch({ depth: true, types: [], ext: "", order: "Newest" })
+    if (reuse && worker) search()
+    else refresh()
+  }
+  function travel(stack, other) {
+    if (!stack.length) return
+    other.push(directory)
+    changeFolder(stack.pop(), false)
+  }
+
+  function changeFolder(dir, record = true) {
+    if (!opened) return
+    dir = dir.replace(/\/+$/, "") || "/"
     if (!safe(dir) || !dir.startsWith("/")) return
+    if (
+      dir === "/" ||
+      [
+        "/System",
+        "/Library",
+        "/private",
+        "/Users",
+        "/usr",
+        "/bin",
+        "/var",
+        "/etc",
+        "/Applications",
+      ].includes(dir)
+    )
+      return Toast.Error("Choose a media folder", "Select a project or a specific folder.")
+    if (record && directory !== dir) {
+      back = [...back, directory].slice(-32)
+      forward = []
+    }
+    allPlaces = false
     directory = dir
     remember(dir)
     resetView()
     refresh()
   }
   function resetView() {
+    scope = ""
+    onlyPaths = null
+    relatedPath = ""
+    page = 0
+    sheet = 0
+    focusRow = -1
+    grid = false
+    pendingList = null
     hints = null
     tab = "Library"
     limit = 50
@@ -225,9 +668,10 @@ module.exports = plugin.defineWindow((ctx) => {
     redraw()
   }
   async function pickFolder() {
+    if (!opened) return
     const before = root
     const dir = await Workspace.PickDirectoryAsync({ title: "Choose a media folder" })
-    if (dir && before === root) changeFolder(dir)
+    if (dir && opened && before === root) changeFolder(dir)
   }
   function goUp() {
     changeFolder(directory.slice(0, directory.lastIndexOf("/")) || "/")
@@ -236,20 +680,45 @@ module.exports = plugin.defineWindow((ctx) => {
     return ctx.services.Menu.OpenAsync({ anchorKey, items, align: "start" })
   }
   async function places() {
+    const pinned = bookmarks.Get()
     const entries = [
-      root,
-      "~/Music",
-      "~/Downloads",
-      "~/Desktop",
-      "~/Movies",
-      "~/Pictures",
-      ...options.recent.filter((p) => p !== root),
+      ...new Set([
+        root,
+        ...pinned,
+        "~/Music",
+        "~/Downloads",
+        "~/Desktop",
+        "~/Movies",
+        "~/Pictures",
+        ...options.recent,
+      ]),
     ]
-    const id = await menu(
-      "Places",
-      entries.map((p, i) => ({ id: "d" + i, title: i === 0 ? "Project · " + p : p })),
-    )
+    const id = await menu("Places", [
+      { id: "pin", title: pinned.includes(directory) ? "Unpin this folder" : "Pin this folder" },
+      { id: "multi", title: "Search project and pinned folders" },
+      ...entries.map((p, i) => ({
+        id: "d" + i,
+        title: (p === root ? "Project · " : pinned.includes(p) ? "★ " : "") + p,
+      })),
+    ])
     if (!id) return
+    if (id === "pin") {
+      bookmarks.Set(
+        pinned.includes(directory)
+          ? pinned.filter((p) => p !== directory)
+          : [directory, ...pinned].slice(0, 20),
+      )
+      redraw()
+      return
+    }
+    if (id === "multi") {
+      allPlaces = true
+      directory = root
+      resetView()
+      touch({ depth: true })
+      refresh()
+      return
+    }
     const dir = entries[Number(id.slice(1))]
     if (dir.startsWith("~/") && worker)
       worker.Write(JSON.stringify({ path: dir, id: ++pathRequest }) + "\n")
@@ -284,13 +753,17 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   async function tagFilter() {
     const values = availableTags()
-    if (!values.length) return Toast.Error("No tags yet", "Right-click a file and choose Edit tags.")
+    if (!values.length)
+      return Toast.Error("No tags yet", "Right-click a file and choose Edit tags.")
     const id = await menu("Tags", [
       { id: "all", title: "All tags" },
       ...values.map((v, i) => ({ id: "t" + i, title: v })),
     ])
     if (id) {
       label = id === "all" ? "" : values[Number(id.slice(1))]
+      page = 0
+      sheet = 0
+      focusRow = -1
       limit = 50
       search()
     }
@@ -304,6 +777,9 @@ module.exports = plugin.defineWindow((ctx) => {
           : [...options.types, kind]
     if (types.length === Object.keys(groups).length) types = []
     touch({ types, ext: "" })
+    page = 0
+    sheet = 0
+    focusRow = -1
     limit = 50
     search()
   }
@@ -317,6 +793,9 @@ module.exports = plugin.defineWindow((ctx) => {
     ])
     if (id) {
       touch({ ext: id === "any" ? "" : id })
+      page = 0
+      sheet = 0
+      focusRow = -1
       limit = 50
       search()
     }
@@ -328,6 +807,9 @@ module.exports = plugin.defineWindow((ctx) => {
     )
     if (order) {
       touch({ order })
+      page = 0
+      sheet = 0
+      focusRow = -1
       limit = 50
       search()
     }
@@ -338,28 +820,38 @@ module.exports = plugin.defineWindow((ctx) => {
       queryTimer = null
     }
     if (worker && tab === "Library") {
-      const prefix = directory === "/" ? "/" : directory + "/"
-      const tags = {},
-        all = labels.Get()
-      for (const p of Object.keys(all)) if (p.startsWith(prefix)) tags[p.slice(prefix.length)] = all[p]
       ++scan
       partial = []
-      const text = filter.Text().trim()
-      worker.Write(
-        JSON.stringify({
-          id: scan,
-          text,
-          hints,
-          types: options.types,
-          ext: options.ext,
-          label,
-          tags,
-          order: options.order,
-          limit,
-        }) + "\n",
-      )
+      pendingList = null
+      sendQuery(scan, limit)
     }
     redraw()
+  }
+  function sendQuery(id, count, kind = null) {
+    const prefix = directory + "/",
+      tags = {},
+      all = labels.Get()
+    for (const p of Object.keys(all)) {
+      if (p.startsWith(prefix)) tags[p.slice(prefix.length)] = all[p]
+      else if (allPlaces) tags[p] = all[p]
+    }
+    worker.Write(
+      JSON.stringify({
+        id,
+        text: filter.Text().trim(),
+        hints,
+        types: kind ? [kind] : options.types,
+        ext: options.ext,
+        label,
+        tags,
+        order: options.order,
+        limit: count,
+        offset: count ? page * limit : 0,
+        metadata: !!options.metadata,
+        related: relatedPath || undefined,
+        only: onlyPaths || undefined,
+      }) + "\n",
+    )
   }
   function handlePacket(text) {
     if (!text.trim()) return
@@ -379,31 +871,54 @@ module.exports = plugin.defineWindow((ctx) => {
       if (packet.id !== pathRequest) return
       const [p, dir, file] = packet.path
       if (dir) changeFolder(p)
-      else if (file && supported(p)) replace([localPath(p)], 0)
-      else Toast.Error("File or folder unavailable", p)
+      else if (file && supported(p)) {
+        if (kindOf(p) === "Images") previewImages([localPath(p)], 0)
+        else replace([localPath(p)], 0)
+      } else Toast.Error("File or folder unavailable", p)
       return
     }
-    if (packet.id !== scan) return
+    if (pendingList && packet.id === pendingList.id) {
+      if (packet.paths) {
+        for (const p of packet.paths) if (supported(p)) pendingList.paths.push(resultPath(p))
+      }
+      if (packet.done) {
+        const batch = pendingList
+        pendingList = null
+        batch.callback(batch.paths)
+        redraw()
+      }
+      return
+    }
+    if (packet.id !== scan || tab !== "Library") return
     if (packet.items) {
       for (const item of packet.items) partial.push(item)
       return
     }
-    const prefix = directory === "/" ? "/" : directory + "/"
     tracks = []
+    revisions = new Map()
     details = new Map()
-    for (const [rel, date, size] of partial) {
-      const path = localPath(prefix + rel)
+    for (const [rel, date, size, summary, stamp] of partial) {
+      const path = resultPath(rel)
       if (supported(path)) {
         tracks.push(path)
-        details.set(path, date + "  ·  " + friendlySize(size))
+        revisions.set(path, String(stamp) + ":" + size)
+        details.set(path, date + "  ·  " + friendlySize(size) + (summary ? "  ·  " + summary : ""))
       }
     }
     partial = []
+    analysisStatus =
+      options.metadata && packet.eligible ? "Tags " + packet.indexed + " / " + packet.eligible : ""
     total = packet.total
     if (packet.done) resolved = scan
+    if (focusRow >= tracks.length) focusRow = -1
+    if (packet.done && page > 0 && !tracks.length) {
+      page = 0
+      search()
+      return
+    }
     if (packet.done && playAfter === scan && tab === "Library") {
       playAfter = -1
-      if (tracks.length) select(tracks, 0)
+      if (tracks.length) select(tracks, Math.max(0, focusRow))
     }
     counts = packet.counts
     scanning = !packet.done
@@ -412,19 +927,25 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   async function submit() {
     const input = clean(filter.Text())
-    if (worker && (input.startsWith("/") || input.startsWith("~/") || input.startsWith("file:///"))) {
+    if (
+      worker &&
+      (input.startsWith("/") || input.startsWith("~/") || input.startsWith("file:///"))
+    ) {
       worker.Write(JSON.stringify({ path: input, id: ++pathRequest }) + "\n")
       return
     }
+    rememberQuery()
     if (queryTimer != null) search()
     if (worker && tab === "Library" && resolved !== scan) {
       playAfter = scan
       return
     }
     const paths = matches()
-    if (paths.length) select(paths, 0)
+    if (paths.length) select(paths, Math.max(0, focusRow))
   }
   function disposeSearch() {
+    pendingList = null
+    analysisStatus = ""
     ++scan
     ++pathRequest
     if (queryTimer != null) {
@@ -437,8 +958,12 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   async function refresh() {
     disposeSearch()
+    page = 0
+    sheet = 0
+    focusRow = -1
     total = 0
     tracks = []
+    revisions = new Map()
     details = new Map()
     counts = {}
     message = ""
@@ -447,7 +972,13 @@ module.exports = plugin.defineWindow((ctx) => {
       try {
         const proc = ctx.services.Process.Spawn({
           program: "/usr/bin/python3",
-          args: ["-I", "-u", "-c", bridge.indexer, JSON.stringify([directory, options.depth, formats])],
+          args: [
+            "-I",
+            "-u",
+            "-c",
+            bridge.indexer,
+            JSON.stringify([directory, options.depth, formats, roots()]),
+          ],
           keepStdin: true,
         })
         worker = proc
@@ -468,7 +999,19 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     await workspaceSearch()
   }
+  function scopedSearch() {
+    return onlyPaths !== null || !!hints || !!relatedPath || directory !== root || allPlaces
+  }
   async function workspaceSearch() {
+    pendingList = null
+    if (scopedSearch()) {
+      tracks = []
+      total = 0
+      scanning = false
+      message = "Folder helper unavailable. Check process access and refresh."
+      redraw()
+      return
+    }
     const id = ++scan
     try {
       const paths = await Workspace.SearchFilesAsync(".mp3", { limit: 5000 })
@@ -485,21 +1028,34 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
   function select(paths, i) {
+    cancelPlaybackIntent()
+    const target = paths[i]
+    if (!target) return
+    rememberQuery()
+    const kind = kindOf(target)
+    if (kind === "Images") return previewImages(paths, i)
     if (tab === "Queue") return start(i)
-    if (kindOf(paths[i]) === "Images" && active()) return quick(paths[i])
-    const kind = kindOf(paths[i])
-    const list = paths.filter((p) => kindOf(p) === kind)
-    replace(list, list.indexOf(paths[i]))
+    const play = (all) => {
+      const list = all.filter((p) => kindOf(p) === kind)
+      const at = list.indexOf(target)
+      if (at >= 0) replace(list, at)
+      else Toast.Error("File no longer listed", "Refresh to find the latest version.")
+    }
+    if (paths === tracks) withResults(play, kind)
+    else play(paths)
   }
   async function choose() {
+    const token = ++intent
     const before = root
     const files = await Workspace.PickFileAsync({
       title: "Open media",
       multiple: true,
       extensions: Object.keys(formats),
     })
-    if (!files || !files.length || before !== root) return
+    if (!opened || token !== intent || !files || !files.length || before !== root) return
     const paths = files.map(localPath)
+    if (paths.length === 1 && supported(paths[0]) && kindOf(paths[0]) === "Images")
+      return previewImages(paths, 0)
     if (!paths.every(supported))
       return Toast.Error("Choose media files", "Select audio, video, images or MIDI.")
     replace(paths, 0)
@@ -511,13 +1067,37 @@ module.exports = plugin.defineWindow((ctx) => {
         button("Choose folder", pickFolder, "primary"),
         button("Open file", choose, "outline"),
         button("Places", places),
+        button("Discover", discover),
+        button("Searches", searchMenu),
         button("Up", goUp),
         button("Refresh", () => {
           tab = "Library"
           refresh()
         }),
       ]),
-      ui.row({ w: "full", align: "center", gap: 6 }, [
+      ui.row({ w: "full", align: "center", gap: 3 }, [
+        ...(back.length ? [button("←", () => travel(back, forward))] : []),
+        ...(forward.length ? [button("→", () => travel(forward, back))] : []),
+        ...path
+          .split("/")
+          .slice(1, -1)
+          .slice(-2)
+          .map((part, i, a) => {
+            const parent = path
+              .split("/")
+              .slice(0, i - a.length)
+              .join("/")
+            return ui.box(
+              {
+                role: "button",
+                label: "Go to " + parent,
+                help: parent,
+                maxW: 72,
+                onPress: () => changeFolder(parent),
+              },
+              [line(part + " ›")],
+            )
+          }),
         ui.box(
           {
             grow: 1,
@@ -536,10 +1116,20 @@ module.exports = plugin.defineWindow((ctx) => {
               }
             },
           },
-          [line(path, 12, "text-interactive", "medium")],
+          [
+            line(
+              allPlaces ? "Project + " + roots().length + " folders" : name(path),
+              12,
+              "text-interactive",
+              "medium",
+            ),
+          ],
         ),
         button(directory === root ? "Project root" : "Back to project", () => changeFolder(root)),
       ]),
+      ...(scope
+        ? [ui.row({ gap: 5, align: "center" }, [line(scope), button("Exit", () => applyQuery(""))])]
+        : []),
       ...(hints
         ? [
             ui.row({ align: "center", gap: 5, wrap: true }, [
@@ -563,6 +1153,7 @@ module.exports = plugin.defineWindow((ctx) => {
         : []),
       ui.field({
         key: "filter",
+        keys: ["ArrowUp", "ArrowDown", "Escape"],
         editor: filter,
         placeholder: "Find media or paste a path and press Return",
         label: "Find media",
@@ -576,7 +1167,9 @@ module.exports = plugin.defineWindow((ctx) => {
           button(
             t,
             () => typeFilter(t),
-            (t === "All" ? !options.types.length : options.types.includes(t)) ? "contrast" : "ghost",
+            (t === "All" ? !options.types.length : options.types.includes(t))
+              ? "contrast"
+              : "ghost",
           ),
         ),
         button(
@@ -597,14 +1190,456 @@ module.exports = plugin.defineWindow((ctx) => {
         button("Sort", sortBy),
         line(options.order),
         button("Reset", () => {
+          const reuse = options.depth && worker
           touch({ types: [], ext: "", depth: true, order: "Newest" })
           resetView()
-          refresh()
+          if (reuse) search()
+          else refresh()
         }),
       ]),
     ])
   }
-  function closeMedia() {
+  const positions = Store.Value("maestro-positions", [])
+  const skipPref = Store.Value("maestro-skip", 10)
+  const waves = new Map()
+  let speed = 1,
+    skip = skipPref.Get(),
+    loopA = null,
+    loopB = null,
+    wave = [],
+    fields = {},
+    scrub = null,
+    playId = -1,
+    pendingOffset = 0
+  let slides = [],
+    slideIndex = 0,
+    reference = "",
+    zoom = 1,
+    slideTimer = null,
+    imageEpoch = 0
+  const pictures = new Map()
+  const imageSignal = ctx.CreateSignal()
+  const dialog = ctx.services.Dialog
+  function stopSlide() {
+    if (slideTimer != null) task.cancel(slideTimer)
+    slideTimer = null
+  }
+  function disposeDeck() {
+    stopSlide()
+    if (dialog && (dialog.IsOpen?.("viewer") || dialog.IsOpen?.("cinema"))) dialog.Close()
+    reference = ""
+    slides = []
+    imageJobs.length = 0
+    ++imageEpoch
+    pictures.clear()
+    waves.clear()
+  }
+  function clearPlayerData() {
+    positions.Set([])
+    playPath = ""
+    waves.clear()
+    pictures.clear()
+    imageJobs.length = 0
+    ++imageEpoch
+  }
+  async function probe(path, mode = kindOf(path)) {
+    if (!supported(path) || !ctx.services.Process?.RunAsync) return null
+    try {
+      const out = await ctx.services.Process.RunAsync({
+        program: "/usr/bin/python3",
+        args: ["-I", "-c", bridge.thumbnail, absolute(path), mode],
+        timeout: 18,
+      })
+      if (!out.ok) return null
+      if (["poster", "thumb", "large"].includes(mode))
+        return out.stdout.trim() ? "data:image/jpeg;base64," + out.stdout.trim() : null
+      return JSON.parse(out.stdout)
+    } catch {
+      return null
+    }
+  }
+  async function inspectFile(path) {
+    const project = root
+    const report = await probe(path)
+    if (project !== root || !opened) return
+    const info = report?.fields || {}
+    const lines = Object.keys(info).map((k) => k + "   " + info[k])
+    if (!lines.length) lines.push("Couldn’t read this file. Check access in Finder.")
+    if (current() && current() !== path && Object.keys(fields).length) {
+      lines.push("", "Now playing   " + name(current()))
+      for (const k of [
+        "Seconds",
+        "BPM",
+        "Key",
+        "Audio",
+        "Sample rate",
+        "Bitrate",
+        "Channels",
+        "Resolution",
+        "Frame rate",
+      ])
+        if (fields[k]) lines.push(k + "   " + fields[k])
+    }
+    await dialog.AlertAsync({ title: name(path), body: [absolute(path), "", ...lines].join("\n") })
+  }
+  // Prioritise the selected image and keep helper concurrency bounded during fast scrolling.
+  let imageWorkers = 0
+  const imageJobs = []
+  function pumpPictures() {
+    while (imageWorkers < 3 && imageJobs.length) {
+      const job = imageJobs.shift()
+      if (!pictures.has(job.key) || job.epoch !== imageEpoch) continue
+      imageWorkers++
+      void probe(job.path, job.mode).then((src) => {
+        imageWorkers--
+        if (job.epoch === imageEpoch && pictures.has(job.key)) {
+          pictures.set(job.key, src || "failed")
+          imageSignal.Fire()
+          library.Fire()
+        }
+        pumpPictures()
+      })
+    }
+  }
+  function picture(path, mode, w, h) {
+    const key = mode + ":" + absolute(path) + ":" + revisions.get(path)
+    if (!pictures.has(key)) {
+      if (pictures.size >= 48) pictures.delete(pictures.keys().next().value)
+      pictures.set(key, "")
+      const job = { path, mode, key, epoch: imageEpoch }
+      if (mode === "large") imageJobs.unshift(job)
+      else imageJobs.push(job)
+      task.defer(pumpPictures)
+    }
+    const src = pictures.get(key)
+    return src && src !== "failed"
+      ? ui.image({ src, w, h, fit: "contain", radius: 5 })
+      : ui.box({ w, h, center: true }, [line(src ? "Quick Look" : "Loading…")])
+  }
+  function gallery(paths, width) {
+    const files = []
+    for (let i = 0; i < paths.length; i++)
+      if (["Images", "Video"].includes(kindOf(paths[i]))) files.push(i)
+    const cols = Math.min(6, Math.max(2, Math.floor((width - 28) / 144)))
+    const size = Math.max(66, Math.floor((width - 32) / cols) - 10)
+    const height = Math.round(size * 0.74)
+    // Rune 2.6.1 rejects ui.image inside a deferred virtualList row.
+    // Build only a small sheet of tiles during the panel render.
+    const batch = cols * 3
+    const start = Math.min(Math.floor((files.length - 1) / batch), sheet) * batch
+    const tiles = []
+    for (
+      let row = start / cols;
+      row < Math.min((start + batch) / cols, Math.ceil(files.length / cols));
+      row++
+    ) {
+      tiles.push(
+        ui.row(
+          { w: "full", gap: 8, py: 4 },
+          files.slice(row * cols, (row + 1) * cols).map((i) => {
+            const p = paths[i]
+            return ui.frame(
+              {
+                key: "tile-" + i + p,
+                role: "button",
+                label: "Preview " + p,
+                help: p,
+                w: size,
+                gap: 4,
+                hover: "surface-hover",
+                onContextMenu: trackMenu(p, tab === "Queue" ? i : -1),
+                onPress: () =>
+                  kindOf(p) === "Images" ? previewImages(paths, i) : select(paths, i),
+              },
+              [
+                picture(p, kindOf(p) === "Images" ? "thumb" : "poster", size, height),
+                line(name(p), 12, "text-strong"),
+              ],
+            )
+          }),
+        ),
+      )
+    }
+    return ui.col({ grow: 1, minH: 0, w: "full", gap: 4 }, [
+      ...(files.length > batch
+        ? [
+            ui.row({ align: "center", gap: 6 }, [
+              ...(start
+                ? [
+                    button("Previous sheet", () => {
+                      sheet = start / batch - 1
+                      redraw()
+                    }),
+                  ]
+                : []),
+              line(start + 1 + "–" + Math.min(start + batch, files.length) + " of " + files.length),
+              ...(start + batch < files.length
+                ? [
+                    button("Next sheet", () => {
+                      sheet = start / batch + 1
+                      redraw()
+                    }),
+                  ]
+                : []),
+            ]),
+          ]
+        : []),
+      ui.col(
+        {
+          key: "gallery-" + page + "-" + start + "-" + filter.Text(),
+          w: "full",
+          grow: 1,
+          minH: 0,
+          scrollY: true,
+        },
+        tiles,
+      ),
+    ])
+  }
+  function previewImages(paths, i) {
+    if (!supported(paths[i])) return
+    if (!dialog || !ctx.AddDialog) return quick(paths[i])
+    stopSlide()
+    slides = paths.filter((p) => kindOf(p) === "Images")
+    slideIndex = slides.indexOf(paths[i])
+    if (slideIndex < 0) return
+    zoom = 1
+    dialog.Open("viewer")
+  }
+  function moveSlide(step) {
+    if (slides.length) slideIndex = (slideIndex + step + slides.length) % slides.length
+    imageSignal.Fire()
+  }
+  function scheduleSlide() {
+    slideTimer = task.delay(4, () => {
+      slideTimer = null
+      if (!dialog.IsOpen?.("viewer")) return
+      moveSlide(1)
+      scheduleSlide()
+    })
+    imageSignal.Fire()
+  }
+  if (ctx.AddDialog) {
+    ctx.AddDialog({
+      id: "viewer",
+      title: "Image preview",
+      size: "x-large",
+      onDismiss: stopSlide,
+      render() {
+        imageSignal.Version()
+        const path = slides[slideIndex]
+        if (!path) return null
+        const pair = reference && reference !== path ? [reference, path] : [path]
+        return ui.col({ w: "full", h: "full", pad: 14, gap: 10 }, [
+          ui.row({ gap: 6, wrap: true }, [
+            ...(slides.length > 1
+              ? [
+                  button("Previous", () => moveSlide(-1)),
+                  line(slideIndex + 1 + " / " + slides.length),
+                  button("Next", () => moveSlide(1)),
+                  button(slideTimer != null ? "Pause slides" : "Slideshow", () => {
+                    if (slideTimer != null) stopSlide()
+                    else scheduleSlide()
+                    imageSignal.Fire()
+                  }),
+                ]
+              : []),
+            button(reference ? "Unpin" : "Pin for comparison", () => {
+              reference = reference ? "" : path
+              imageSignal.Fire()
+            }),
+            button("Fit", () => {
+              zoom = 1
+              imageSignal.Fire()
+            }),
+            button("2×", () => {
+              zoom = 2
+              imageSignal.Fire()
+            }),
+            button("4×", () => {
+              zoom = 4
+              imageSignal.Fire()
+            }),
+            button("Quick Look", () => quick(path)),
+            button(
+              "Done",
+              () => {
+                stopSlide()
+                dialog.Close()
+              },
+              "primary",
+            ),
+          ]),
+          ui.row(
+            { grow: 1, minH: 0, gap: 12, w: "full" },
+            pair.map((p) =>
+              ui.frame(
+                {
+                  key: "image-" + p,
+                  onContextMenu: trackMenu(p),
+                  grow: 1,
+                  minW: 0,
+                  h: "full",
+                  gap: 6,
+                },
+                [
+                  line(name(p), 14, "text-strong", "medium"),
+                  line(folder(p)),
+                  ui.box({ grow: 1, minH: 0, w: "full", scrollX: zoom > 1, scrollY: zoom > 1 }, [
+                    picture(p, "large", zoom * 100 + "%", zoom * 100 + "%"),
+                  ]),
+                  ui.row({ gap: 5 }, [
+                    button("Finder", () => reveal(p)),
+                    button("Info", () => {
+                      stopSlide()
+                      void inspectFile(p)
+                    }),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        ])
+      },
+    })
+    ctx.AddDialog({
+      id: "cinema",
+      title: "Video",
+      size: "fullscreen",
+      render() {
+        changed.Version()
+        if (video == null) return null
+        return ui.col({ w: "full", h: "full", pad: 12, gap: 6 }, [
+          ui.box({ grow: 1, minH: 0, w: "full" }, [ui.video({ video, w: "full", h: "full" })]),
+          ui.row({ align: "center", gap: 8 }, [
+            button(state === "Playing" ? "Pause" : "Resume", toggle),
+            line(clock(time)),
+            slider("Video seek", time / (duration || 1), (f) => seek(f * duration)),
+            line(clock(duration)),
+            button("Done", () => dialog.Close()),
+          ]),
+        ])
+      },
+    })
+  }
+  function compareTake(path) {
+    if (!supported(path)) return
+    if (kindOf(path) === "Images") {
+      const list = matches().filter((p) => kindOf(p) === "Images")
+      if (!list.includes(path)) list.unshift(path)
+      if (!reference) reference = path
+      previewImages(list, list.indexOf(path))
+      return
+    }
+    if (
+      kindOf(path) === "Audio" &&
+      current() &&
+      current() !== path &&
+      kindOf(current()) === "Audio" &&
+      ![takeA, takeB].includes(path)
+    ) {
+      takeA = current()
+      takeB = path
+    }
+    cancelPlaybackIntent()
+    const at = queue.indexOf(path)
+    if (at < 0) add(path)
+    return start(at < 0 ? queue.length - 1 : at, time)
+  }
+  function rememberPosition() {
+    if (!playPath || !duration) return
+    const key = playPath
+    const list = positions.Get().filter((item) => item[0] !== key)
+    if (time >= 2 && time < duration - 1) list.unshift([key, time])
+    positions.Set(list.slice(0, 100))
+  }
+  let playPath = ""
+  function didPlay(id) {
+    if (id === playId || id !== generation) return
+    playId = id
+    const path = current()
+    playPath = absolute(path)
+    recent = [path, ...recent.filter((p) => p !== path)].slice(0, 50)
+    recordPlay(path)
+    save()
+  }
+  function applyLoop() {
+    if (native) native.Write("loop " + (loopA || 0) + " " + (loopB || 0) + "\n")
+    changed.Fire()
+  }
+  async function playbackOptions() {
+    const id = generation
+    const bookmark = current() && positions.Get().find((x) => x[0] === absolute(current()))
+    const items = [
+      ...(current() ? [{ id: "info", title: "File information" }] : []),
+      ...(bookmark ? [{ id: "resume", title: "Resume at " + clock(bookmark[1]) }] : []),
+      ...(video != null
+        ? [
+            { id: "screen", title: "Full screen" },
+            ...(state === "Paused" && fields["Frame rate"]
+              ? [{ id: "frame", title: "Step one frame (approx.)" }]
+              : []),
+          ]
+        : []),
+      ...(native || video != null
+        ? [
+            { id: "a", title: "Set loop start at " + clock(time) },
+            ...(loopA != null
+              ? [
+                  { id: "b", title: "Set loop end at " + clock(time) },
+                  { id: "off", title: "Clear loop" },
+                ]
+              : []),
+          ]
+        : []),
+      ...(native
+        ? [0.5, 0.75, 1, 1.25, 1.5, 2].map((n) => ({
+            id: "rate" + n,
+            title: (n === speed ? "✓ " : "") + "Speed " + n + "×",
+          }))
+        : []),
+      ...[5, 10, 15, 30].map((n) => ({
+        id: "skip" + n,
+        title: (skip === n ? "✓ " : "") + "Jump " + n + " seconds",
+      })),
+    ]
+    const result = await menu("Playback options", items)
+    if (!result || generation !== id) return
+    if (result === "info") return inspectFile(current())
+    if (result === "screen") dialog.Open("cinema")
+    if (result === "frame") seek(time + 1 / parseFloat(fields["Frame rate"]))
+    if (result === "resume") {
+      if (active()) seek(bookmark[1])
+      else return start(index, bookmark[1])
+    }
+    if (result === "a") {
+      loopA = time
+      loopB = null
+      applyLoop()
+    }
+    if (result === "b") {
+      if (time <= loopA + 0.2)
+        return Toast.Error("Move past the loop start", "Choose an end at least 0.2 seconds later.")
+      loopB = time
+      applyLoop()
+      seek(loopA)
+    }
+    if (result === "off") {
+      loopA = loopB = null
+      applyLoop()
+    }
+    if (result.startsWith("rate") && native) {
+      speed = Number(result.slice(4))
+      native.Write("rate " + speed + "\n")
+    }
+    if (result.startsWith("skip")) {
+      skip = Number(result.slice(4))
+      skipPref.Set(skip)
+    }
+    changed.Fire()
+  }
+
+  function closeMedia(closeViewer) {
     if (look) {
       look.Kill()
       look = null
@@ -617,17 +1652,31 @@ module.exports = plugin.defineWindow((ctx) => {
       video = null
     }
     preview = ""
+    if (dialog?.IsOpen?.("cinema")) dialog.Close()
+    if (closeViewer && dialog?.IsOpen?.("viewer")) {
+      stopSlide()
+      dialog.Close()
+    }
   }
+  let failedTracks = 0
   function complete(id, ok) {
     if (id !== generation) return
+    if (ok) time = duration
+    if (!ok && index + 1 < queue.length && failedTracks++ < 4) {
+      Toast.Error("Skipped " + name(current()), "Check access or try Quick Look.")
+      return start(index + 1, 0, true)
+    }
     if (ok && repeat === "One") return start(index)
-    if (ok && (index + 1 < queue.length || repeat === "All")) return start((index + 1) % queue.length)
-    release()
+    if (ok && (index + 1 < queue.length || repeat === "All"))
+      return start((index + 1) % queue.length)
+    release(false)
     state = ok ? "Finished" : "Couldn’t play. Right-click for Quick Look."
     redraw()
   }
   function quick(path) {
-    if (!supported(path)) return
+    if (!opened || !supported(path)) return
+    if (!ctx.services.Process)
+      return Toast.Error("Quick Look unavailable", "Check Maestro’s process permission.")
     if (look) look.Kill()
     const proc = ctx.services.Process.Spawn({
       program: "/usr/bin/qlmanage",
@@ -645,29 +1694,57 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
   function nativeAudio(path, id) {
+    const key = absolute(path)
+    const cached = waves.get(key)
     const proc = ctx.services.Process.Spawn({
       program: "/usr/bin/swift",
       args: ["-e", bridge.audio],
-      env: { MAESTRO_FILE: absolute(path), MAESTRO_VOLUME: String(gain) },
+      env: {
+        MAESTRO_FILE: key,
+        MAESTRO_VOLUME: String(gain),
+        MAESTRO_OFFSET: String(pendingOffset),
+        MAESTRO_RATE: String(speed),
+        MAESTRO_WAVE: cached?.version || "",
+      },
       keepStdin: true,
     })
     native = proc
+    let ended = false
     proc.Output.Connect((stream, text) => {
       if (proc !== native || id !== generation || stream !== "stdout") return
       for (const raw of text.split("\n")) {
-        const fields = raw.trim().split(" ")
-        if (fields[0] === "duration") {
-          duration = Number(fields[1])
+        const parts = raw.trim().split(" ")
+        if (parts[0] === "duration") {
+          duration = Number(parts[1])
+          time = Number(parts[2]) || 0
+          if (cached && cached.version === parts[3]) wave = cached.wave
           state = "Playing"
+          didPlay(id)
         }
-        if (fields[0] === "time") time = Number(fields[1])
+        if (parts[0] === "ended") ended = true
+        if (parts[0] === "time") time = Math.max(0, Number(parts[1]) || 0)
+        if (parts[0] === "wave" && parts.length === 82) {
+          wave = parts.slice(2).map(Number)
+          if (waves.size >= 40) waves.delete(waves.keys().next().value)
+          waves.set(key, { version: parts[1], wave })
+        }
       }
       changed.Fire()
     })
     proc.Exited.Connect((result) => {
       if (proc !== native || id !== generation) return
       native = null
-      complete(id, result.code === 0)
+      if (
+        !ended &&
+        state === "Loading" &&
+        !path.startsWith("/") &&
+        ctx.services.Audio.PlayFileAsync
+      ) {
+        fallback = true
+        void sound()
+        return
+      }
+      complete(id, result.code === 0 && ended)
     })
   }
   function watchVideo(id) {
@@ -676,7 +1753,15 @@ module.exports = plugin.defineWindow((ctx) => {
     if (v.status === "failed" || v.status === "ended") return complete(id, v.status === "ended")
     duration = v.duration
     time = v.time
-    if (v.playing) state = "Playing"
+    if (v.playing) {
+      state = "Playing"
+      didPlay(id)
+      if (pendingOffset > 0 && duration > 0) {
+        if (pendingOffset < duration) seek(pendingOffset)
+        pendingOffset = 0
+      }
+      if (loopB != null && time >= loopB) seek(loopA)
+    }
     changed.Fire()
     timer = task.delay(0.4, () => watchVideo(id))
   }
@@ -685,13 +1770,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const outside = path.startsWith("/")
     if (kind === "Images") {
       if (outside) {
-        const out = await ctx.services.Process.RunAsync({
-          program: "/usr/bin/python3",
-          args: ["-I", "-c", bridge.thumbnail, absolute(path)],
-          timeout: 12,
-        })
+        const src = await probe(path, "large")
         if (id !== generation) return
-        if (out.ok && out.stdout.trim()) preview = "data:image/jpeg;base64," + out.stdout.trim()
+        preview = src || ""
       } else cover = ctx.services.Images.LoadWorkspace(path, { maxSize: 1280 })
       state = cover != null || preview ? "Preview" : "Use Quick Look"
       redraw()
@@ -712,12 +1793,25 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     nativeAudio(path, id)
   }
+  filter.KeyPressed?.Connect((key) => {
+    if (key === "Escape") {
+      applyQuery("")
+      return
+    }
+    const paths = matches()
+    focusRow = Math.min(paths.length - 1, Math.max(0, focusRow + (key === "ArrowUp" ? -1 : 1)))
+    redraw()
+  })
   filter.Changed.Connect(() => {
+    pendingList = null
+    page = 0
+    sheet = 0
+    focusRow = -1
     limit = 50
     if (queryTimer != null) task.cancel(queryTimer)
     if (worker && tab === "Library") {
       ++scan
-      queryTimer = task.delay(0.09, () => {
+      queryTimer = task.delay(0.045, () => {
         queryTimer = null
         search()
       })
@@ -730,9 +1824,20 @@ module.exports = plugin.defineWindow((ctx) => {
     timer = null
     Audio.Stop()
   }
-  function release() {
-    closeMedia()
+  function release(closeViewer = true) {
+    // Stop all transports before touching persistent storage.
     halt()
+    closeMedia(closeViewer)
+    try {
+      rememberPosition()
+    } catch {
+      Toast.Error("Position unavailable", "Couldn’t save the last playback position.")
+    }
+    playPath = ""
+    loopA = loopB = scrub = null
+    wave = []
+    fields = {}
+    pendingOffset = 0
     if (cover != null) ctx.services.Images.Release(cover)
     cover = null
     media = null
@@ -765,28 +1870,30 @@ module.exports = plugin.defineWindow((ctx) => {
       ok = false
     }
     if (id !== generation) return
-    if (ok && repeat === "One") return start(index)
-    if (ok && (index + 1 < queue.length || repeat === "All")) return start((index + 1) % queue.length)
-    release()
-    state = ok ? "Finished" : "Can’t play this file"
-    redraw()
+    if (ok) didPlay(id)
+    complete(id, ok)
   }
 
-  async function start(i) {
+  async function start(i, offset = 0, recovering = false) {
+    if (!opened || (server && !server.IsLocal())) return
     if (i < 0 || i >= queue.length || !supported(queue[i])) return
-    release()
+    release(false)
     index = i
     const path = current(),
       id = generation
-    recent = [path, ...recent.filter((p) => p !== path)].slice(0, 50)
+    if (!recovering) failedTracks = 0
+    pendingOffset = offset
+    if (ctx.services.Process)
+      void probe(path).then((report) => {
+        if (!report || id !== generation) return
+        fields = report.fields
+        if (report.art) preview = "data:image/jpeg;base64," + report.art
+        changed.Fire()
+      })
     state = "Loading"
     save()
     try {
-      if (
-        path.startsWith("/") ||
-        kindOf(path) !== "Audio" ||
-        (extension(path) !== "mp3" && ctx.services.Process)
-      ) {
+      if (path.startsWith("/") || kindOf(path) !== "Audio" || ctx.services.Process?.Spawn) {
         try {
           await showMedia(path, id)
         } catch {
@@ -810,6 +1917,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function toggle() {
+    if (state === "Loading") return
     if (native || video != null) {
       const pause = state === "Playing"
       if (native) native.Write((pause ? "pause" : "resume") + "\n")
@@ -841,6 +1949,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function seek(seconds) {
+    if (!Number.isFinite(seconds)) return
     if (native || video != null) {
       time = Math.max(0, Math.min(duration, seconds))
       if (native) native.Write("seek " + time + "\n")
@@ -865,23 +1974,171 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
   }
 
+  const collectionTools = require("./collections.js")
+  const undo = []
+  let queueVersion = 0
+  const catalog = collectionTools.collections({
+    services: ctx.services,
+    absolute,
+    localPath,
+    supported,
+    redraw,
+    addMany,
+    restore: restoreQueue,
+    tags: labels,
+    search,
+    formats,
+    menu,
+    undo: undoQueue,
+    withResults: (callback) => withResults(callback),
+    clearRecent() {
+      recent = []
+      save()
+    },
+  })
+
+  function resetCollections() {
+    undo.length = 0
+    queueVersion++
+    catalog.reset(root)
+  }
+  function recordPlay(path) {
+    catalog.record(path)
+  }
+  function reviewLabel(path) {
+    const text = catalog.label(path)
+    return text ? text.trim() + "  ·  " : ""
+  }
+  function toggleSelection(path) {
+    catalog.toggle(path)
+  }
+  function collectionMenu() {
+    return catalog.open(queue, undo.length)
+  }
+
+  // Queues are replaced, never mutated, so snapshots can share the same arrays.
+  function checkpoint() {
+    undo.push({ paths: queue, at: index })
+    let size = 0
+    for (let i = undo.length - 1; i >= 0; i--) {
+      size += undo[i].paths.length
+      if (undo.length - i > 20 || (size > 200000 && i < undo.length - 1)) {
+        undo.splice(0, i + 1)
+        break
+      }
+    }
+    queueVersion++
+  }
+
+  function undoQueue() {
+    const snapshot = undo.pop()
+    if (!snapshot) return
+    queueVersion++
+    if (current() !== snapshot.paths[snapshot.at]) stop()
+    queue = snapshot.paths
+    index = snapshot.at
+    save()
+  }
+
+  function clearQueue() {
+    if (!queue.length) return
+    checkpoint()
+    stop()
+    queue = []
+    index = -1
+    save()
+  }
+
+  function restoreQueue(paths) {
+    const items = paths.filter(supported)
+    if (!items.length) return
+    checkpoint()
+    const at = active() ? items.indexOf(current()) : -1
+    if (at < 0) stop()
+    queue = items
+    index = Math.max(at, 0)
+    resetView()
+    tab = "Queue"
+    save()
+  }
+
   function replace(paths, at) {
-    if (!paths.length) return
+    if (!paths.length || !supported(paths[at])) return
+    checkpoint()
     queue = paths.slice()
     start(at)
   }
 
-  function add(path) {
-    queue = [...queue, path]
+  function addMany(paths, playNext = false) {
+    const items = paths.filter(supported)
+    if (!items.length) return
+    checkpoint()
+    const at = playNext ? index + 1 : queue.length
+    queue = queue.slice(0, at).concat(items, queue.slice(at))
     if (index < 0) index = 0
     save()
   }
 
+  function add(path) {
+    addMany([path])
+  }
+
   function remove(i) {
-    if (i === index) return
+    if (i < 0 || i >= queue.length) return
+    checkpoint()
+    if (i === index) stop()
     queue = queue.filter((_, n) => n !== i)
-    if (i < index) index--
+    if (i < index || index >= queue.length) index--
     save()
+  }
+
+  function move(from, to) {
+    if (
+      !Number.isInteger(from) ||
+      !Number.isInteger(to) ||
+      from < 0 ||
+      from >= queue.length ||
+      to < 0 ||
+      to >= queue.length ||
+      from === to
+    )
+      return
+    checkpoint()
+    const result = collectionTools.moved(queue, index, from, to)
+    queue = result.items
+    index = result.index
+    save()
+  }
+
+  function queueRow(row, i) {
+    const group = "maestro-queue-" + queueVersion
+    return ui.dropZone(
+      {
+        key: "drop-" + i,
+        w: "full",
+        group,
+        onDrop: (event) => {
+          if (!event.data || group !== "maestro-queue-" + queueVersion) return
+          const from = Number(event.data)
+          if (from === i) return
+          const slot = event.placement === "after" ? i + 1 : i
+          move(from, slot > from ? slot - 1 : slot)
+        },
+      },
+      [
+        ui.dragItem(
+          {
+            key: "drag-" + i,
+            w: "full",
+            group,
+            data: String(i),
+            cursor: "grab",
+            help: "Drag to reorder or right-click to move",
+          },
+          [row],
+        ),
+      ],
+    )
   }
 
   function like(path) {
@@ -890,6 +2147,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function stop() {
+    cancelPlaybackIntent()
     release()
     redraw()
   }
@@ -912,30 +2170,123 @@ module.exports = plugin.defineWindow((ctx) => {
   function reveal(path) {
     if (supported(path)) System.Reveal(absolute(path))
   }
-  function trackMenu(path) {
+  async function openLocal(path, mode) {
+    const target = absolute(path)
+    const destination = mode === "directory" ? folder(target) : target
+    if (!safe(destination) || !destination.startsWith("/")) return
+    try {
+      const out = await ctx.services.Process.RunAsync({
+        program: "/usr/bin/python3",
+        args: ["-I", "-c", collectionTools.openLocal, destination, mode],
+        timeout: 8,
+      })
+      if (out.ok) return
+    } catch {}
+    Toast.Error("Couldn’t open " + name(path), "Try Show in Finder and check file permissions.")
+  }
+
+  function trackMenu(path, queueIndex = -1) {
     if (!supported(path)) return undefined
-    const directory = root
+    const project = root
+    const version = queueVersion
     return async ({ x = 0, y = 0 }) => {
+      const review = catalog.info(path)
+      const queued = queueIndex >= 0 && queue[queueIndex] === path
       const action = await ctx.services.Menu.OpenAsync({
         x,
         y,
         label: name(path),
         items: [
           { id: "reveal", title: "Show in Finder" },
-          { id: "copy", title: "Copy File Path" },
-          { id: "folder", title: "Browse containing folder" },
-          { id: "tag", title: "Edit tags…" },
+          { id: "play", title: kindOf(path) === "Images" ? "Preview image" : "Play" },
           { id: "quick", title: "Quick Look" },
+          { id: "info", title: "File information", detail: catalog.plays(path) + " plays" },
+          { id: "folder", title: "Browse containing folder" },
+          {
+            title: "Open or copy",
+            children: [
+              { id: "directory", title: "Open folder in Finder" },
+              { id: "external", title: "Open in default app" },
+              ...(kindOf(path) === "Images" ? [{ id: "preview", title: "Open in Preview" }] : []),
+              { id: "copy", title: "Copy File Path" },
+              { id: "relative", title: "Copy project-relative path" },
+              { id: "name", title: "Copy filename" },
+            ],
+          },
+          { kind: "separator" },
+          { id: "related", title: "Find related takes" },
+          ...(kindOf(path) !== "MIDI"
+            ? [
+                {
+                  id: "compare",
+                  title: kindOf(path) === "Images" ? "Compare images" : "Switch at current time",
+                },
+              ]
+            : []),
+          { id: "next", title: "Play next" },
           { id: "queue", title: "Add to queue" },
+          ...(queued
+            ? [
+                { id: "up", title: "Move up", enabled: queueIndex > 0 },
+                { id: "down", title: "Move down", enabled: queueIndex + 1 < queue.length },
+                { id: "remove", title: "Remove from queue" },
+              ]
+            : []),
+          { id: "playlist", title: "Add to playlist…" },
+          { kind: "separator" },
+          { id: "like", title: "Favourite", checked: likes.includes(path) },
+          { id: "best", title: "Preferred take", checked: !!review.best },
+          { id: "tag", title: "Edit tags…" },
+          {
+            title: "Rate and annotate",
+            children: [
+              { id: "note", title: "Edit notes…" },
+              { id: "category", title: "Edit category…" },
+              ...[5, 4, 3, 2, 1, 0].map((n) => ({
+                id: "stars" + n,
+                title: n ? "★".repeat(n) : "Unrated",
+                checked: (review.stars || 0) === n,
+              })),
+            ],
+          },
+          {
+            id: "select",
+            title: "Select for batch",
+            checked: catalog.selected(path),
+            detail: "Playlists",
+          },
         ],
       })
-      if (directory !== root) return
+      if (!action || project !== root || !opened || (queued && version !== queueVersion)) return
       if (action === "reveal") reveal(path)
+      if (action === "play") {
+        if (kindOf(path) === "Images") previewImages([path], 0)
+        else if (queued) start(queueIndex)
+        else if (path === current()) {
+          if (state !== "Playing") toggle()
+        } else replace([path], 0)
+      }
       if (action === "copy") System.CopyText(absolute(path))
+      if (action === "relative") System.CopyText(collectionTools.relativeTo(absolute(path), root))
+      if (action === "name") System.CopyText(name(path))
       if (action === "folder") changeFolder(folder(absolute(path)))
-      if (action === "tag") void tagFile(path)
+      if (["directory", "external", "preview"].includes(action)) await openLocal(path, action)
+      if (action === "tag") await tagFile(path)
       if (action === "quick") quick(path)
       if (action === "queue") add(path)
+      if (action === "next") addMany([path], true)
+      if (action === "like") like(path)
+      if (action === "playlist") await catalog.append([path])
+      if (action === "select") toggleSelection(path)
+      if (action === "note" || action === "category") await catalog.edit(path, action)
+      if (action === "best") catalog.set(path, { best: !review.best })
+      if (/^stars[0-5]$/.test(action)) catalog.set(path, { stars: Number(action.slice(5)) })
+      if (action === "related") related(path)
+      if (action === "info") await inspectFile(path)
+      if (action === "compare") compareTake(path)
+      if (queued && action === "up") move(queueIndex, queueIndex - 1)
+      if (queued && action === "down") move(queueIndex, queueIndex + 1)
+      if (queued && action === "remove") remove(queueIndex)
     }
   }
   /** @param {Color} color @param {FontWeight} weight */
@@ -980,32 +2331,57 @@ module.exports = plugin.defineWindow((ctx) => {
       [0.91, ink],
     ]) {
       const d = Math.round(size * Number(ratio))
-      node = ui.box({ w: d, h: d, radius: d / 2, fill: /** @type {Color} */ (fill), center: true }, [
-        node,
-      ])
+      node = ui.box(
+        { w: d, h: d, radius: d / 2, fill: /** @type {Color} */ (fill), center: true },
+        [node],
+      )
     }
     return ui.box({ w: size, h: size, radius: 7, fill: color, center: true }, [node])
   }
 
   function slider(label, fraction, change) {
-    const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)))
+    const pos = label === "Seek" && scrub != null ? scrub : fraction
+    const scale = wave.length ? Math.max(1, ...wave) : 1
+    const pct = Math.max(0, Math.min(100, Math.round(pos * 100)))
     return ui.box(
       {
         key: label,
         label,
-        help: label,
+        help: label === "Seek" && wave.length ? "Drag to seek · Relative peaks" : label,
         grow: 1,
         minW: 30,
         h: 22,
         justify: "center",
         onDrag: (e) => {
-          if (e.phase === "up" && typeof e.fx === "number") change(e.fx)
+          if (typeof e.fx !== "number") return
+          if (e.phase === "up") {
+            scrub = null
+            change(e.fx)
+          } else if (label === "Seek") {
+            scrub = e.fx
+            changed.Fire()
+          }
         },
       },
       [
-        ui.box({ w: "full", h: 5, radius: 3, fill: "#494b54" }, [
-          ui.box({ w: `${pct}%`, h: 5, radius: 3, fill: orange }, []),
-        ]),
+        label === "Seek" && wave.length
+          ? ui.row(
+              { w: "full", align: "center", gap: 1 },
+              wave.map((v, i) =>
+                ui.box(
+                  {
+                    grow: 1,
+                    minW: 0,
+                    h: Math.max(1, Math.round((22 * v) / scale)),
+                    fill: i < wave.length * pos ? orange : "#858a96",
+                  },
+                  [],
+                ),
+              ),
+            )
+          : ui.box({ w: "full", h: 5, radius: 3, fill: "#494b54" }, [
+              ui.box({ w: `${pct}%`, h: 5, radius: 3, fill: orange }, []),
+            ]),
       ],
     )
   }
@@ -1025,15 +2401,17 @@ module.exports = plugin.defineWindow((ctx) => {
             : disc(path || "", size)
     const sections = [
       ui.row({ w: "full", align: "center", justify: "between" }, [
-        line(narrow ? "MAESTRO" : "MAESTRO   /   MEDIA", 11, orange, "medium"),
+        line(width < 300 ? "M" : "MAESTRO", 11, orange, "medium"),
+        control("Playback options", "•••", playbackOptions, false, 32),
         ...(path ? [control("Show in Finder", "Finder", () => reveal(path), false, 65)] : []),
         control("Stop music", "■  Stop", stop, false, 76),
       ]),
       ...(artSize
         ? [
-            ui.frame({ key: "cover", onContextMenu: trackMenu(path), w: "full", center: true, py: 6 }, [
-              artwork,
-            ]),
+            ui.frame(
+              { key: "cover", onContextMenu: trackMenu(path), w: "full", center: true, py: 6 },
+              [artwork],
+            ),
           ]
         : []),
       ui.frame(
@@ -1049,8 +2427,33 @@ module.exports = plugin.defineWindow((ctx) => {
           ...(!artSize ? [artwork] : []),
           ui.col({ grow: 1, minW: 0, gap: 4 }, [
             line(path ? state + "   ·   " + (index + 1) + " / " + queue.length : "Ready", 11, soft),
-            line(path ? title(path) : "Choose a file", narrow ? 15 : 18, white, "medium"),
-            line(path ? folder(path) : name(root), 12, soft),
+            line(
+              path ? fields.Title || title(path) : "Choose a file",
+              narrow ? 15 : 18,
+              white,
+              "medium",
+            ),
+            ...(fields.Artist || fields.Album
+              ? [line([fields.Artist, fields.Album].filter(Boolean).join("  ·  "), 12, white)]
+              : []),
+            line(
+              path
+                ? [
+                    extension(path).toUpperCase(),
+                    fields.Bitrate,
+                    fields["Sample rate"],
+                    fields.Channels ? fields.Channels + " ch" : "",
+                    fields.Resolution,
+                    fields.BPM ? fields.BPM + " BPM" : "",
+                    fields.Key,
+                  ]
+                    .filter(Boolean)
+                    .join("  ·  ")
+                : name(root),
+              11,
+              soft,
+            ),
+            ...(path && artSize ? [line(folder(path), 11, soft)] : []),
           ]),
           ...(path
             ? [
@@ -1064,7 +2467,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ],
       ),
       ui.row({ w: "full", align: "center", gap: 9 }, [
-        line(clock(time), 11, soft),
+        line(clock(scrub == null ? time : scrub * duration), 11, soft),
         ...(duration
           ? [slider("Seek", time / duration, (f) => seek(f * duration))]
           : [ui.box({ grow: 1, h: 4, radius: 2, fill: "#41434a" }, [])]),
@@ -1072,7 +2475,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ]),
       ui.row({ w: "full", justify: "center", gap: narrow ? 5 : 10, align: "center" }, [
         control("Previous track", "|◀", previous),
-        control("Back 10 seconds", "−10", () => seek(time - 10)),
+        control("Back " + skip + " seconds", "−" + skip, () => seek(time - skip)),
         control(
           playing ? "Pause" : state === "Paused" ? "Resume" : "Play",
           playing ? "Ⅱ" : "▶",
@@ -1084,7 +2487,7 @@ module.exports = plugin.defineWindow((ctx) => {
           true,
           46,
         ),
-        control("Forward 10 seconds", "+10", () => seek(time + 10)),
+        control("Forward " + skip + " seconds", "+" + skip, () => seek(time + skip)),
         control("Next track", "▶|", next),
       ]),
       ui.row({ w: "full", align: "center", gap: 8 }, [
@@ -1126,6 +2529,56 @@ module.exports = plugin.defineWindow((ctx) => {
         ]),
       )
     }
+    if (takeA && takeB && (path === takeA || path === takeB)) {
+      const other = path === takeA ? takeB : takeA
+      sections.push(
+        ui.row({ w: "full", align: "center", gap: 5 }, [
+          control(
+            "Switch take at current time",
+            path === takeA ? "To B" : "To A",
+            () => compareTake(other),
+            false,
+            52,
+          ),
+          ui.box(
+            {
+              grow: 1,
+              minW: 0,
+              role: "button",
+              label: "Compare " + name(other),
+              help: absolute(other),
+              onPress: () => inspectFile(other),
+            },
+            [line(name(other), 12, white)],
+          ),
+          control(
+            "End comparison",
+            "×",
+            () => {
+              takeA = takeB = ""
+              redraw()
+            },
+            false,
+            30,
+          ),
+        ]),
+      )
+    }
+    if (loopA != null || (speed !== 1 && native))
+      sections.push(
+        line(
+          [
+            native ? speed + "×" : "",
+            loopA == null
+              ? ""
+              : "A  " + clock(loopA) + "   B  " + (loopB == null ? "Set end in •••" : clock(loopB)),
+          ]
+            .filter(Boolean)
+            .join("    "),
+          11,
+          white,
+        ),
+      )
     if (fallback) sections.push(line("Basic playback · Volume applies on next play", 11, soft))
     if (queue[index + 1] && !narrow)
       sections.push(
@@ -1142,6 +2595,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const q = filter.Text().trim().toLowerCase()
     if (tab === "Queue") return queue
     const source = tab === "Liked" ? likes : tab === "Recent" ? recent : tracks
+    if (!worker && tab === "Library" && scopedSearch()) return []
     if (worker && tab === "Library") return tracks
     return source.filter(
       (p) =>
@@ -1154,13 +2608,15 @@ module.exports = plugin.defineWindow((ctx) => {
   function browse() {
     const paths = matches()
     const queued = tab === "Queue"
-    const rows = paths.slice(0, limit).map((path, i) => {
+    const renderRow = (i) => {
+      const path = paths[i]
       const selected = queued ? index === i : current() === path
-      const label = (kindOf(path) === "Images" || kindOf(path) === "MIDI" ? "Preview " : "Play ") + path
-      return ui.frame(
+      const label =
+        (kindOf(path) === "Images" || kindOf(path) === "MIDI" ? "Preview " : "Play ") + path
+      const row = ui.frame(
         {
           direction: "row",
-          onContextMenu: trackMenu(path),
+          onContextMenu: trackMenu(path, queued ? i : -1),
           key: "row-" + i + path,
           w: "full",
           align: "center",
@@ -1168,7 +2624,7 @@ module.exports = plugin.defineWindow((ctx) => {
           px: 5,
           py: 3,
           radius: 7,
-          fill: selected ? "accent-subtle" : "bg-base",
+          fill: i === focusRow ? "surface-selected" : selected ? "accent-subtle" : "bg-base",
         },
         [
           ui.row(
@@ -1187,16 +2643,28 @@ module.exports = plugin.defineWindow((ctx) => {
             },
             [
               ui.box({ w: 25, center: true }, [
-                line(selected ? "▶" : String(i + 1), 11, selected ? "text-interactive" : "text-weak"),
+                line(
+                  i === focusRow
+                    ? "›"
+                    : selected && active()
+                      ? state === "Paused"
+                        ? "Ⅱ"
+                        : state === "Loading"
+                          ? "…"
+                          : "▶"
+                      : String(page * limit + i + 1),
+                  11,
+                  selected ? "text-interactive" : "text-weak",
+                ),
               ]),
               ui.col({ grow: 1, minW: 0, gap: 3 }, [
                 line(name(path), 13, "text-strong", "medium"),
                 line(
-                  (details.get(path) || "") +
+                  [reviewLabel(path), details.get(path)].filter(Boolean).join("   ·   ") +
                     (tagsFor(path).length ? "   #" + tagsFor(path).join(" #") : ""),
                   11,
                 ),
-                line(folder(path), 11, selected ? "text-base" : "text-weak"),
+                line(folder(path), 11, "text-base"),
               ]),
             ],
           ),
@@ -1221,15 +2689,12 @@ module.exports = plugin.defineWindow((ctx) => {
             : [button("+", () => add(path))]),
         ],
       )
-    })
-    if (paths.length > limit || (tab === "Library" && total > limit))
-      rows.push(
-        button("Show more", () => {
-          limit += 50
-          search()
-        }),
-      )
-    if (!paths.length)
+      return queued ? queueRow(row, i) : row
+    }
+    const rows = []
+    if (!paths.length && onlyPaths && !scanning)
+      rows.push(line("No confirmed files here. Try Discover → Today."))
+    else if (!paths.length)
       rows.push(
         line(
           queued
@@ -1251,6 +2716,14 @@ module.exports = plugin.defineWindow((ctx) => {
         t,
         () => {
           hints = null
+          page = 0
+          sheet = 0
+          focusRow = -1
+          grid = false
+          pendingList = null
+          scope = ""
+          relatedPath = ""
+          onlyPaths = null
           tab = t
           limit = 50
           filter.SetText("")
@@ -1260,64 +2733,177 @@ module.exports = plugin.defineWindow((ctx) => {
       ),
     )
     return ui.col({ w: "full", minH: 0, grow: 1, gap: 6 }, [
-      ui.row({ gap: 2, w: "full", wrap: true }, tabs),
+      ui.row({ gap: 2, w: "full", wrap: true }, [...tabs, button("Playlists", collectionMenu)]),
       ui.row({ align: "center", w: "full", wrap: true, gap: 3 }, [
         line(
           tab === "Library" && worker
-            ? (scanning ? "Scanning · " : "") + total + " files"
+            ? (scanning ? "Scanning · " : "") + total + (total === 1 ? " file" : " files")
             : paths.length + (paths.length === 1 ? " track" : " tracks"),
         ),
         ...(paths.length
           ? [
-              button("Shuffle shown", () => {
-                const list = mix(paths)
-                if (queued) replace(list, 0)
-                else select(list, 0)
+              button("Shuffle", () => {
+                const kind = paths.some((p) => kindOf(p) === "Audio") ? "Audio" : kindOf(paths[0])
+                withResults((all) => {
+                  const batch = mix(all.filter((p) => kindOf(p) === kind))
+                  if (kind === "Images" && batch.length) previewImages(batch, 0)
+                  else replace(batch, 0)
+                }, kind)
               }),
+              ...(queued ? [] : [button("+ Queue", () => withResults(addMany))]),
+              ...(paths.some((p) => ["Images", "Video"].includes(kindOf(p)))
+                ? [
+                    button(grid ? "List" : "Gallery", () => {
+                      sheet = 0
+                      grid = !grid
+                      redraw()
+                    }),
+                  ]
+                : []),
+              ...(focusRow >= 0 && paths[focusRow]
+                ? [
+                    button("Reveal", () => reveal(paths[focusRow])),
+                    button("Preview", () => quick(paths[focusRow])),
+                  ]
+                : []),
+              ...(page
+                ? [
+                    line("Page " + (page + 1)),
+                    button("‹ Prev", () => {
+                      page--
+                      sheet = 0
+                      focusRow = -1
+                      search()
+                    }),
+                  ]
+                : []),
+              ...(tab === "Library" && total > (page + 1) * limit
+                ? [
+                    button("Next ›", () => {
+                      page++
+                      sheet = 0
+                      focusRow = -1
+                      search()
+                    }),
+                  ]
+                : []),
+              ...(pendingList
+                ? [
+                    line("Building queue…"),
+                    button("Cancel", () => {
+                      pendingList = null
+                      redraw()
+                    }),
+                  ]
+                : []),
             ]
           : []),
-        ...(queued
-          ? [
-              button("Clear", () => {
-                stop()
-                queue = []
-                index = -1
-                save()
-              }),
-            ]
-          : []),
+        ...(queued ? [button("Clear", clearQueue), button("Undo", undoQueue)] : []),
       ]),
       ...(message && tab === "Library" ? [line(message)] : []),
-      ui.col({ key: "tracks-" + tab + filter.Text(), w: "full", grow: 1, minH: 0, scrollY: true }, rows),
+      ...(analysisStatus
+        ? [line(analysisStatus)]
+        : !options.metadata && /(?:^|\s)(duration|bpm|key):/i.test(filter.Text())
+          ? [line("Enable Index media metadata in Searches.")]
+          : []),
+      paths.length
+        ? grid && paths.some((p) => ["Images", "Video"].includes(kindOf(p)))
+          ? gallery(paths, paneWidth)
+          : ui.virtualList({
+              key: "tracks-" + tab + page + filter.Text(),
+              w: "full",
+              grow: 1,
+              minH: 0,
+              scrollY: true,
+              count: paths.length,
+              version: library.Version(),
+              estimatedRowHeight: 70,
+              renderRow,
+              scrollToIndex: focusRow >= 0 ? focusRow : undefined,
+            })
+        : ui.col({ grow: 1 }, rows),
     ])
   }
 
   let pendingMatch = null
   function launchSearch() {
+    const previous = directory,
+      previousDepth = options.depth,
+      previousPlaces = allPlaces
     if (!opened) return
     if (pendingMatch && Sessions.Routed()?.id === pendingMatch.session) {
       const match = pendingMatch.match
       touch({ types: [], ext: "", depth: true, order: "Newest" })
       directory = root
+      allPlaces = bookmarks.Get().length > 0
       resetView()
       if (match.names.length || match.takes.length || match.words.length > 1) hints = match
       else Toast.Error("No filenames or take labels", "Showing newest project media.")
     }
     pendingMatch = null
-    refresh()
+    if (
+      worker &&
+      previous === directory &&
+      previousDepth === options.depth &&
+      previousPlaces === allPlaces
+    )
+      search()
+    else refresh()
   }
+  function findMedia(sessionId, text) {
+    if ((server && !server.IsLocal()) || !sessionId || !text || sessionId !== Sessions.Routed()?.id)
+      return
+    pendingMatch = { match: messageHints(text), session: sessionId }
+    Layout.OpenPanel("player", { sessionId, mode: "select" })
+    if (opened)
+      task.defer(() => {
+        if (pendingMatch) launchSearch()
+      })
+  }
+  ctx.AddCodeBlockAction?.({
+    id: "find-outputs",
+    languages: [
+      "bash",
+      "sh",
+      "zsh",
+      "text",
+      "json",
+      "python",
+      "javascript",
+      "typescript",
+      "console",
+      "",
+    ],
+    icon: "search",
+    title: "Find media in this block",
+    run: (props) => findMedia(props.sessionId, props.code),
+  })
+  ctx.AddSlot?.({
+    id: "reply-media",
+    at: "session.message.footer",
+    order: 80,
+    render(_, props) {
+      if (!props.messageId || !props.sessionId || !props.completed || !server?.IsLocal())
+        return null
+      return button("Find media", async () => {
+        const session = Sessions.Routed()
+        if (session?.id !== props.sessionId) return
+        const text = await replyText(session, props.messageId)
+        if (text) findMedia(session.id, text)
+        else
+          Toast.Error(
+            "No media text available",
+            "Right-click the reply and choose Find media from this message.",
+          )
+      })
+    },
+  })
   ctx.AddMenuItem({
     menu: "session.message",
     id: "find-media",
     title: "Find media from this message",
     run(_, context) {
-      if (!context || !context.text) return
-      pendingMatch = { match: messageHints(context.text), session: context.sessionId }
-      Layout.OpenPanel("player", { sessionId: context.sessionId, mode: "select" })
-      if (opened)
-        task.defer(() => {
-          if (pendingMatch) launchSearch()
-        })
+      if (context) findMedia(context.sessionId, context.text)
     },
   })
   ctx.AddPanel({
@@ -1329,15 +2915,35 @@ module.exports = plugin.defineWindow((ctx) => {
       pendingMatch = null
       opened = false
       disposeSearch()
+      disposeDeck()
       stop()
     },
     render(view, props) {
+      if (server && !server.IsLocal()) {
+        if (opened) {
+          opened = false
+          disposeSearch()
+          disposeDeck()
+          stop()
+          queue = []
+          index = -1
+        }
+        return line("Open a local workspace to browse media.")
+      }
       if (root !== props.directory || !opened) {
         opened = true
+        cancelPlaybackIntent()
         disposeSearch()
+        disposeDeck()
         release()
+        back = []
+        forward = []
+        allPlaces = false
+        resetView()
         ++scan
         root = props.directory
+        takeA = takeB = ""
+        resetCollections()
         hints = null
         directory = locations.Get()[root] || root
         label = ""
@@ -1353,9 +2959,18 @@ module.exports = plugin.defineWindow((ctx) => {
         filter.SetText("")
         task.defer(launchSearch)
       }
+      const sid = Sessions.Routed()?.id
+      if (sid !== routed) {
+        routed = sid
+        if (onlyPaths || hints) {
+          resetView()
+          task.defer(search)
+        }
+      }
       const width = props.width || 360
       const wide = width >= 720 && props.height >= 520
       const deckWidth = wide ? Math.min(392, Math.floor(width * 0.46)) : width
+      paneWidth = width - deckWidth - 40 > 0 ? width - deckWidth - 40 : width - 18
       const size = wide ? Math.min(deckWidth - 32, Math.floor(props.height - 344)) : 0
       const player = view.Memo(
         "deck",
@@ -1364,7 +2979,7 @@ module.exports = plugin.defineWindow((ctx) => {
       )
       const list = ui.col({ grow: 1, minW: 0, minH: 0, gap: 8 }, [
         ...(wide ? [header()] : []),
-        view.Memo("music", root + ":" + library.Version(), browse),
+        view.Memo("music", root + ":" + library.Version() + ":" + width, browse),
       ])
       if (wide)
         return ui.row({ w: "full", h: "full", pad: 12, gap: 16, align: "start" }, [
@@ -1416,12 +3031,55 @@ module.exports = plugin.defineWindow((ctx) => {
     slash: { name: "stopmusic" },
     run: stop,
   })
-  ctx.AddCommand({ id: "toggle", title: "Play or pause music", group: "Player", run: toggle })
+  ctx.AddCommand({
+    id: "switch",
+    title: "Switch comparison take",
+    bind: "mod+shift+9",
+    editable: true,
+    group: "Player",
+    run() {
+      if (opened && takeA && takeB && (current() === takeA || current() === takeB))
+        compareTake(current() === takeA ? takeB : takeA)
+    },
+  })
+  ctx.AddCommand({
+    id: "toggle",
+    title: "Play or pause music",
+    group: "Player",
+    run: () => {
+      if (opened) toggle()
+    },
+  })
   ctx.AddCommand({
     id: "reveal",
     title: "Show current track in Finder",
     group: "Player",
-    run: () => reveal(current()),
+    run: () => {
+      if (opened) reveal(current())
+    },
   })
-  ctx.AddCommand({ id: "next", title: "Next music track", group: "Player", run: next })
+  for (const [id, title, run] of [
+    ["prev", "Previous track", previous],
+    ["preview", "Quick Look selected result", () => quick(matches()[Math.max(0, focusRow)])],
+    ["finder", "Reveal selected result in Finder", () => reveal(matches()[Math.max(0, focusRow)])],
+    ["undo-queue", "Undo queue change", undoQueue],
+    ["compare", "Compare selected take", () => compareTake(matches()[Math.max(0, focusRow)])],
+  ])
+    ctx.AddCommand({
+      id: String(id),
+      title: String(title),
+      group: "Player",
+      editable: true,
+      run() {
+        if (opened && typeof run === "function" && (id === "undo-queue" || matches().length)) run()
+      },
+    })
+  ctx.AddCommand({
+    id: "next",
+    title: "Next music track",
+    group: "Player",
+    run: () => {
+      if (opened) next()
+    },
+  })
 })

@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "media-player"
 name = "Maestro Media Player"
-version = "1.1.0"
+version = "2.0.0"
 contract = "1.20"
 description = "Find and play local media. Uses local processes to search folders and preview files."
 capabilities = ["process"]
