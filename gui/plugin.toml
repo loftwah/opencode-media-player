@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "media-player"
+name = "Media Player"
+version = "0.1.0"
+contract = "1.20"
+description = "Listen to MP3s while you work in OpenCode."
+capabilities = []
+entry = "init.js"

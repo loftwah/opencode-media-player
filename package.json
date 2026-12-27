@@ -1,0 +1,8 @@
+{
+  "name": "opencode-media-player",
+  "version": "0.1.0",
+  "private": true,
+  "exports": {"./gui-experimental": "./gui/plugin.toml"},
+  "scripts": {"test": "node --test", "typecheck": "tsc -p gui/tsconfig.json"},
+  "devDependencies": {"@opencode/plugin": "2.6.0", "typescript": "5.9.3"}
+}
