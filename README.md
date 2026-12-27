@@ -2,7 +2,7 @@
 
 # Maestro Music Player for OpenCode Rune
 
-Two folders. Two files called `preview.mp3`. You know which one sounds right. Click **Finder** beside the track and macOS selects that exact file.
+Two folders. Two files called `preview.mp3`. You know which one sounds right. Right-click the track and choose **Show in Finder**. macOS selects that exact file.
 
 Play the MP3s in your project while you work in OpenCode Desktop. Queue a few takes, loop the one you like and come back to it from **Liked**.
 
@@ -47,6 +47,8 @@ The desktop plugin runs from source. You don't need Node, a build step or a Maes
 | Stop | Stops music without interrupting the agent. Closing the Player tab also stops playback. |
 
 Use **⌘⇧.** or **`/stopmusic`** when the player is out of sight. The command palette also has **Play or pause music**, **Next music track** and **Show current track in Finder**.
+
+Right-click any track, the current title or the artwork for **Show in Finder** and **Copy File Path**. Both actions leave playback alone.
 
 ## Playback and privacy
 

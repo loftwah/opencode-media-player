@@ -322,6 +322,24 @@ module.exports = plugin.defineWindow((ctx) => {
   function reveal(path) {
     if (mp3(path)) System.Reveal(root + "/" + path)
   }
+  function trackMenu(path) {
+    if (!mp3(path)) return undefined
+    const directory = root
+    return async ({ x = 0, y = 0 }) => {
+      const action = await ctx.services.Menu.OpenAsync({
+        x,
+        y,
+        label: name(path),
+        items: [
+          { id: "reveal", title: "Show in Finder" },
+          { id: "copy", title: "Copy File Path" },
+        ],
+      })
+      if (directory !== root) return
+      if (action === "reveal") reveal(path)
+      if (action === "copy") System.CopyText(directory + "/" + path)
+    }
+  }
   /** @param {Color} color @param {FontWeight} weight */
   const line = (text, size = 12, color = "text-weak", weight = "regular") =>
     ui.text(text, { size, color, weight, noWrap: true, truncate: true, minW: 0 })
@@ -409,24 +427,40 @@ module.exports = plugin.defineWindow((ctx) => {
         ...(path ? [control("Show in Finder", "Finder", () => reveal(path), false, 65)] : []),
         control("Stop music", "■  Stop", stop, false, 76),
       ]),
-      ...(artSize ? [ui.box({ w: "full", center: true, py: 6 }, [artwork])] : []),
-      ui.row({ gap: 12, align: "center", w: "full" }, [
-        ...(!artSize ? [artwork] : []),
-        ui.col({ grow: 1, minW: 0, gap: 4 }, [
-          line(path ? state + "   ·   " + (index + 1) + " / " + queue.length : "Ready", 11, soft),
-          line(path ? title(path) : "Choose a track", narrow ? 15 : 18, white, "medium"),
-          line(path ? folder(path) : name(root), 12, soft),
-        ]),
-        ...(path
-          ? [
-              control(
-                likes.includes(path) ? "Unfavourite" : "Favourite",
-                likes.includes(path) ? "♥" : "♡",
-                () => like(path),
-              ),
-            ]
-          : []),
-      ]),
+      ...(artSize
+        ? [
+            ui.frame({ key: "cover", onContextMenu: trackMenu(path), w: "full", center: true, py: 6 }, [
+              artwork,
+            ]),
+          ]
+        : []),
+      ui.frame(
+        {
+          key: "now-playing",
+          direction: "row",
+          onContextMenu: trackMenu(path),
+          gap: 12,
+          align: "center",
+          w: "full",
+        },
+        [
+          ...(!artSize ? [artwork] : []),
+          ui.col({ grow: 1, minW: 0, gap: 4 }, [
+            line(path ? state + "   ·   " + (index + 1) + " / " + queue.length : "Ready", 11, soft),
+            line(path ? title(path) : "Choose a track", narrow ? 15 : 18, white, "medium"),
+            line(path ? folder(path) : name(root), 12, soft),
+          ]),
+          ...(path
+            ? [
+                control(
+                  likes.includes(path) ? "Unfavourite" : "Favourite",
+                  likes.includes(path) ? "♥" : "♡",
+                  () => like(path),
+                ),
+              ]
+            : []),
+        ],
+      ),
       ui.row({ w: "full", align: "center", gap: 9 }, [
         line(clock(time), 11, soft),
         ...(duration
@@ -497,8 +531,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const rows = paths.slice(0, limit).map((path, i) => {
       const selected = queued ? index === i : current() === path
       const label = "Play " + path
-      return ui.row(
+      return ui.frame(
         {
+          direction: "row",
+          onContextMenu: trackMenu(path),
           key: "row-" + i + path,
           w: "full",
           align: "center",

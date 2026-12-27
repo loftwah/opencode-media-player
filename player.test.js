@@ -12,6 +12,7 @@ function host(read = async () => frames()) {
   const calls = [],
     pending = [],
     actions = new Map(),
+    menus = new Map(),
     commands = {},
     values = new Map(),
     timers = new Set()
@@ -24,6 +25,7 @@ function host(read = async () => frames()) {
     {},
     {
       get: () => (p, children) => {
+        if (p.onContextMenu) menus.set(p.key, p.onContextMenu)
         if (p.onPress || p.onDrag) actions.set(p.label || p.text, p.onPress || p.onDrag)
         return typeof p === "string" ? p : children
       },
@@ -53,7 +55,17 @@ function host(read = async () => frames()) {
     services: {
       Sessions: { Routed: () => ({ id: "s" }) },
       Layout: { OpenPanel: (id) => calls.push(id) },
-      System: { Now: () => 1000, Reveal: (p) => calls.push(p) },
+      Menu: {
+        OpenAsync: async (spec) => {
+          calls.push(spec)
+          return picked
+        },
+      },
+      System: {
+        CopyText: (t) => calls.push("copied " + t),
+        Now: () => 1000,
+        Reveal: (p) => calls.push(p),
+      },
       Store: {
         Value: (key, d) => ({ Get: () => values.get(key) ?? d, Set: (x) => values.set(key, x) }),
       },
@@ -96,6 +108,7 @@ function host(read = async () => frames()) {
   function draw(directory = root) {
     root = directory
     actions.clear()
+    menus.clear()
     return panel.render({ Memo: (k, v, f) => f() }, { directory, width: 320 }).flat(Infinity)
   }
   draw()
@@ -112,6 +125,8 @@ function host(read = async () => frames()) {
     calls,
     pending,
     actions,
+    menus,
+    select: (id) => (picked = id),
     commands,
     timers,
     values,
@@ -213,4 +228,23 @@ test("index variable bit rates, reject invalid files and read embedded art", () 
   const m = analyse(data)
   assert.equal(m.offsets.length, 3)
   assert.equal(m.art.length, 4)
+})
+test("track menu targets the clicked file, even when another track is playing", async () => {
+  const h = host()
+  await tick()
+  await h.press("Play a.mp3")
+  const point = { x: 12, y: 55 }
+  h.select("reveal")
+  await h.menus.get("row-1folder/B.MP3")(point)
+  assert.equal(h.calls.at(-2).x, 12)
+  assert.equal(h.calls.at(-2).items[0].title, "Show in Finder")
+  assert.equal(h.calls.at(-1), "/work/folder/B.MP3")
+  h.select("copy")
+  await h.menus.get("now-playing")(point)
+  assert.equal(h.calls.at(-1), "copied /work/a.mp3")
+  assert.equal(h.pending.length, 1)
+  assert.equal(h.timers.size, 1)
+  h.select(null)
+  await h.menus.get("now-playing")(point)
+  assert.equal(h.calls.at(-1).y, 55)
 })
