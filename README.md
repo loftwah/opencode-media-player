@@ -1,14 +1,16 @@
-[![Maestro Music Player for OpenCode Rune](assets/cover.png)](https://maestro.loftwah.com/)
+[![Maestro Media Player for OpenCode Rune](assets/cover.png)](https://maestro.loftwah.com/)
 
-# Maestro Music Player for OpenCode Rune
+# Maestro Media Player for OpenCode Rune
 
-Two folders. Two files called `preview.mp3`. You know which one sounds right. Right-click the track and choose **Show in Finder**. macOS selects that exact file.
+Rune says “S2 is the one.” Where did it save S2?
 
-Play the MP3s in your project while you work in OpenCode Desktop. Queue a few takes, loop the one you like and come back to it from **Liked**.
+Right-click the reply and choose **Find media from this message**. Maestro looks for filenames, take labels and shared words in the active project. Click **S2** to narrow the results, click a file to listen or press **Finder** to select it on disk.
 
 [Download the player](https://github.com/loftwah/opencode-media-player/releases/latest) · [Explore Maestro](https://maestro.loftwah.com/discover) · [Report an issue](https://github.com/loftwah/opencode-media-player/issues)
 
 ## Install on macOS
+
+You’ll need OpenCode Desktop with Rune on macOS and Apple’s Command Line Tools for Python 3 and Swift. Run `xcode-select --install` if they’re missing.
 
 1. Download the player ZIP from the [latest release](https://github.com/loftwah/opencode-media-player/releases/latest) and unzip it somewhere permanent. Alternatively, clone this repository.
 
@@ -26,41 +28,41 @@ Play the MP3s in your project while you work in OpenCode Desktop. Queue a few ta
    }
    ```
 
-3. Enable **Maestro Music Player** when Rune asks. If the prompt doesn't appear, restart OpenCode Desktop. In a session, type **`/player`** or press **⌘⇧P** and select **Open media player**.
+3. Enable **Maestro Media Player** when Rune asks. If the prompt doesn't appear, restart OpenCode Desktop. In a session, type **`/player`** or press **⌘⇧P** and select **Open media player**.
 
 The desktop plugin runs from source. You don't need Node, a build step or a Maestro account to listen. Remove the folder entry from your config to uninstall.
 
 ## Find the take you want
 
-**Library** uses Rune’s file index for the active workspace and its subfolders. Type part of a filename or folder name to narrow the list. Click a track to play from that point in the results. The queue stays put while you search for something else.
+**Library** starts in the current project with all supported media types and subfolders included. It remembers your last folder per project. **Reset** clears filters, includes subfolders and puts the newest files first.
 
-| Control | What it does |
+| I want to | How |
 | --- | --- |
-| Finder | Selects the file in Finder without starting playback. Also available on the current track. |
-| Open MP3 | Picks one or more workspace files, including takes the index missed. Replaces the queue and starts playback. |
-| + | Adds a track to the end of the queue. |
-| Queue | Plays a queued track, removes other tracks with × or clears the queue. Your files stay on disk. |
-| ♡ | Saves the track to Liked. Click again to remove it. |
-| Recent | Lists the last 50 distinct tracks you started. |
-| Shuffle | Starts a shuffled copy of the current list. |
-| Loop | Cycles through off, the whole queue and one track. |
-| Stop | Stops music without interrupting the agent. Closing the Player tab also stops playback. |
+| Find an export | Type words in any order. Search checks filenames, folders and tags. Press Return to play the first result. Use **Refresh** after a new export. |
+| Change folders | Use **Choose folder**, `/mediafolder`, **Up** or **Places**. Click the path to paste a folder or file. **Back to project** returns to the workspace. |
+| See just this directory | Click **✓ Subfolders**. Click **This folder only** to include nested folders again. |
+| Compare formats | Combine **Audio**, **Video**, **Images** and **MIDI** or pick a specific extension under **Format**. |
+| Review a batch | Right-click a file and choose **Edit tags…**. Enter comma-separated labels, then use **Tags** to filter. Tags stay in Rune and leave the files untouched. |
+| Find the original | Click **Finder** or right-click a result for **Show in Finder**, **Copy File Path** or **Browse containing folder**. |
+| Build a queue | Click **+** or choose multiple files with **Open file**. Clicking a library item starts a queue from the loaded results of its type. Use **Show more** to load another 50. |
+| Listen again | Click the heart for **Liked** or open **Recent**. Drag the timeline, jump ten seconds or loop one track or the queue. |
+| Stop playback | Press **Stop**, **⌘⇧.** or `/stopmusic`. Closing the Player tab also stops playback. |
 
-Use **⌘⇧.** or **`/stopmusic`** when the player is out of sight. The command palette also has **Play or pause music**, **Next music track** and **Show current track in Finder**.
+## What the message action can find
 
-Right-click any track, the current title or the artwork for **Show in Finder** and **Copy File Path**. Both actions leave playback alone.
+Rune supplies the selected message’s text. Maestro searches the project recursively and ranks likely matches locally. A short label can refer to several files. Check the filename and folder before choosing one. **Exit matches** returns to the library. The action leaves the original reply alone and never automatically opens a path from chat.
 
 ## Playback and privacy
 
-- The plugin requests no privileged capabilities. It plays local files through Rune. It stores the queue, likes, recent paths and selected track in Rune’s plugin store by workspace. Volume is shared across workspaces.
-- The library requests up to 5,000 results from Rune. Use **Refresh** after an export. To play music elsewhere, open the folder as a workspace.
-- The player reads MP3 frames to estimate duration and supports embedded JPEG and PNG covers in common ID3 tags. Drag the progress bar or jump ten seconds. Seeking and gain changes restart decoding near the selected frame, so you may hear a brief gap.
-- Rune limits binary reads to 32 MiB. Large files and files without a usable frame index fall back to basic playback where supported. In basic mode seeking is unavailable and volume changes apply on the next play.
-- Developed for OpenCode Desktop 2.6.1 on macOS. The GUI plugin API is experimental. Other platforms and remote workspaces are unverified.
+- Rune’s **process** permission grants broad local program access. Review [the plugin](gui/init.js) and [its helpers](gui/bridge.js) before enabling it. Maestro runs fixed local commands to scan folders, play audio, generate previews and invoke Quick Look. It makes no network requests and uploads no media or chat text.
+- The folder index lives in memory. It skips hidden entries, symlinks, app bundles, node_modules, venv and Python cache directories. Rune stores paths, tags, favourites, recent items, queues and preferences locally. Use local workspaces. Remote workspaces are untested.
+- Project MP3s use Rune audio with embedded JPEG or PNG artwork when available. Frame-based seeking can leave a brief gap. Large or unusual files may use basic playback without seeking. Other audio uses macOS AVAudioPlayer.
+- Workspace video uses Rune’s video surface. Images have previews. External video and MIDI use Quick Look. Available decoders vary by Mac. A listed extension doesn’t guarantee playback.
+- Developed with OpenCode Desktop 2.6.1 on macOS. The GUI plugin API is experimental.
 
 ## Development
 
-Run `npm ci --ignore-scripts`, `npm run typecheck` and `npm test` with Node 22 or newer. Tests use a simulated Rune host and synthetic MP3 frame headers. For a desktop check, open two folders with identically named takes in one project. Play each, check Finder selects the correct file, seek, pause, resume and stop with the panel hidden.
+Run `npm ci --ignore-scripts`, `npm run typecheck` and `npm test` with Node 22 or newer. Tests use a simulated Rune host, synthetic MP3 frame headers and a real Python folder scan in a temporary directory. For a desktop check, open two folders with identically named takes in one project. Play each, check Finder selects the correct file, seek, pause, resume and stop with the panel hidden.
 
 If you [report a problem](https://github.com/loftwah/opencode-media-player/issues), include the Rune version, operating system, file size and steps to reproduce it. Leave private paths and recordings out.
 

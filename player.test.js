@@ -8,7 +8,7 @@ function frames(count = 1000) {
   for (let i = 0; i < count; i++) bytes.set([255, 251, 144, 0], i * 417)
   return bytes
 }
-function host(read = async () => frames()) {
+function host(read = async () => frames(), Process) {
   const calls = [],
     pending = [],
     actions = new Map(),
@@ -36,6 +36,9 @@ function host(read = async () => frames()) {
     return new Promise((resolve) => pending.push(resolve))
   }
   const ctx = {
+    AddMenuItem(item) {
+      commands[item.id] = item.run
+    },
     AddPanel(p) {
       panel = p
     },
@@ -53,6 +56,7 @@ function host(read = async () => frames()) {
       SetText: (t) => (query = t),
     }),
     services: {
+      Process,
       Sessions: { Routed: () => ({ id: "s" }) },
       Layout: { OpenPanel: (id) => calls.push(id) },
       Menu: {
@@ -102,7 +106,12 @@ function host(read = async () => frames()) {
   const sandbox = {
     module: {},
     task,
-    require: (id) => (id.endsWith("/ui") ? ui : { defineWindow: (fn) => fn(ctx) }),
+    require: (id) =>
+      id === "./bridge.js"
+        ? require("./gui/bridge.js")
+        : id.endsWith("/ui")
+          ? ui
+          : { defineWindow: (fn) => fn(ctx) },
   }
   vm.runInNewContext(source, sandbox)
   function draw(directory = root) {
@@ -138,7 +147,7 @@ function host(read = async () => frames()) {
     },
     pick: (files) => {
       picked = files
-      return press("Open MP3")
+      return press("Open file")
     },
   }
 }
@@ -151,8 +160,8 @@ test("workspace index, exact reveal and multi-select", async () => {
   assert.equal(h.pending.length, 0)
   await h.pick(["/work/f one.mp3", "/work/a.mp3"])
   assert.deepEqual(h.calls.at(-1), ["f one.mp3", 0.75])
-  await h.pick(["/work/file.mp3", "/other/b.mp3"])
-  assert.equal(h.calls.at(-1), "Choose workspace MP3s")
+  await h.pick(["/work/file.mp3", "/other/b.txt"])
+  assert.equal(h.calls.at(-1), "Choose media files")
   h.commands.reveal()
   assert.equal(h.calls.at(-1), "/work/f one.mp3")
 })
@@ -247,4 +256,111 @@ test("track menu targets the clicked file, even when another track is playing", 
   h.select(null)
   await h.menus.get("now-playing")(point)
   assert.equal(h.calls.at(-1).y, 55)
+})
+
+const fs = require("node:fs")
+const path = require("node:path")
+const os = require("node:os")
+const { spawn } = require("node:child_process")
+const library = {}
+vm.runInNewContext(
+  source.slice(source.indexOf("const name"), source.indexOf("module.exports")) +
+    "\nglobalThis.formats=formats",
+  library,
+)
+async function indexed(dir, depth, query = {}) {
+  const proc = spawn("python3", [
+    "-I",
+    "-u",
+    "-c",
+    require("./gui/bridge.js").indexer,
+    JSON.stringify([dir, depth, library.formats]),
+  ])
+  const timer = setTimeout(() => proc.kill(), 12000)
+  try {
+    proc.stdin.write(
+      JSON.stringify({
+        id: 1,
+        text: "",
+        types: [],
+        ext: "",
+        tags: {},
+        label: "",
+        order: "Newest",
+        limit: 50,
+        ...query,
+      }) + "\n",
+    )
+    let rows = []
+    for await (const line of require("node:readline").createInterface({ input: proc.stdout })) {
+      const p = JSON.parse(line)
+      if (p.items) rows.push(...p.items.map((i) => i[0]))
+      else if (p.done) return rows
+      else rows = []
+    }
+    throw Error("No index response")
+  } finally {
+    clearTimeout(timer)
+    proc.kill()
+  }
+}
+test("recursive, flat, typed, tagged and message searches against a local folder", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro test "))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dir, "Band's Mix"))
+  const song = "Band's Mix/shuffle-S1-dnb.MP3"
+  for (const file of [song, "S2.mov", "S10.png", "score.mid", ".hidden.mp3", "file.txt"])
+    fs.writeFileSync(path.join(dir, file), "")
+  fs.symlinkSync(path.join(dir, song), path.join(dir, "link.mp3"))
+  assert.equal((await indexed(dir, true)).length, 4)
+  assert.equal((await indexed(dir, false)).length, 3)
+  assert.deepEqual(await indexed(dir, true, { types: ["Audio"], text: "dnb band" }), [song])
+  assert.deepEqual(await indexed(dir, true, { ext: "mov" }), ["S2.mov"])
+  assert.deepEqual(await indexed(dir, true, { tags: { [song]: ["final"] }, label: "final" }), [song])
+  assert.deepEqual(
+    (await indexed(dir, true, { hints: library.messageHints("Takes S1 and S2") })).sort(),
+    [song, "S2.mov"],
+  )
+  assert.deepEqual(
+    await indexed(dir, true, { hints: library.messageHints("See [score](./score.mid)") }),
+    ["score.mid"],
+  )
+})
+
+test("a message opens a closed panel and waits for the index before searching", async () => {
+  let output, latest
+  const h = host(undefined, {
+    Spawn: () => ({
+      Output: {
+        Connect(fn) {
+          output = fn
+        },
+      },
+      Exited: { Connect() {} },
+      Kill() {},
+      Write(line) {
+        latest = JSON.parse(line)
+      },
+    }),
+  })
+  await tick()
+  h.close()
+  h.commands["find-media"]("message", {
+    sessionId: "s",
+    text: "Compare S1 and S2, then /other/demo.mp3",
+  })
+  await tick()
+  h.draw()
+  await tick()
+  assert.equal(latest, undefined)
+  output("stdout", '{"ready":true}')
+  assert.deepEqual(latest.hints.takes, ["s1", "s2"])
+  assert.deepEqual(latest.hints.names, ["demo.mp3"])
+  assert.equal(latest.path, undefined)
+  output("stdout", JSON.stringify({ id: latest.id, items: [["take-s1.mp3", "today", 100]] }))
+  output("stdout", JSON.stringify({ id: latest.id, total: 1, done: true, counts: { Audio: 1 } }))
+  assert.ok(h.draw().includes("take-s1.mp3"))
+  assert.equal(h.pending.length, 0)
+  await h.press("Show in Finder take-s1.mp3")
+  assert.equal(h.calls.at(-1), "/work/take-s1.mp3")
 })

@@ -1,8 +1,9 @@
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
+const bridge = require("./bridge.js")
 
 const name = (path) => path.split("/").pop()
-const title = (path) => name(path).slice(0, -4).split("_").join(" ")
+const title = (path) => name(path).slice(0, name(path).lastIndexOf(".")).split("_").join(" ")
 const folder = (path) => path.slice(0, path.lastIndexOf("/") + 1).slice(0, -1) || "Workspace"
 const clock = (seconds) => Math.floor(seconds / 60) + ":" + ("0" + Math.floor(seconds % 60)).slice(-2)
 const mp3 = (path) =>
@@ -12,6 +13,51 @@ const mp3 = (path) =>
   !path.startsWith("/") &&
   !path.includes(":") &&
   !path.includes("\\")
+
+const formats = {}
+const groups = {
+  Audio: "mp3 wav flac m4a aac ogg opus aif aiff caf alac wma",
+  Video: "mp4 m4v mov webm mkv avi mpg mpeg",
+  Images: "png jpg jpeg webp gif avif heic bmp tif tiff svg",
+  MIDI: "mid midi",
+}
+for (const kind of Object.keys(groups)) for (const ext of groups[kind].split(" ")) formats[ext] = kind
+const extension = (path) => name(path).split(".").pop().toLowerCase()
+const kindOf = (path) => formats[extension(path)]
+const safe = (path) =>
+  typeof path === "string" &&
+  !!path &&
+  !path.includes("\0") &&
+  !path.split("/").includes("..") &&
+  !path.includes("://")
+const supported = (path) => safe(path) && typeof kindOf(path) === "string"
+const clean = (s) =>
+  s
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .split("\\ ")
+    .join(" ")
+const friendlySize = (size) =>
+  size > 1048576 ? (size / 1048576).toFixed(1) + " MB" : Math.ceil(size / 1024) + " KB"
+
+// Treat a message as search hints only. Never execute, open or follow a path from chat.
+function messageHints(text) {
+  const raw = text.slice(0, 24000).toLowerCase()
+  const words = raw.match(/[a-z0-9]+/g) || []
+  const takes = [...new Set(words.filter((w) => /^[a-z]\d{1,3}$/.test(w)))].slice(0, 24)
+  const names = [
+    ...new Set((raw.match(/[^\/\s\u0060"'<>()[\]|]+\.[a-z0-9]{2,5}\b/g) || []).filter(supported)),
+  ].slice(0, 30)
+  const stop =
+    "this that with from were have your here they their into what where then these those been there just file files audio video image media".split(
+      " ",
+    )
+  return {
+    takes,
+    names,
+    words: [...new Set(words.filter((w) => w.length >= 4 && !stop.includes(w)))].slice(0, 180),
+  }
+}
 
 function mix(paths) {
   const result = paths.slice()
@@ -123,9 +169,559 @@ module.exports = plugin.defineWindow((ctx) => {
     storage.Set({ queue, index, likes, recent })
     redraw()
   }
+  const prefs = Store.Value("media-browser-v2", {
+    recent: [],
+    depth: true,
+    types: [],
+    order: "Newest",
+    ext: "",
+  })
+  const locations = Store.Value("media-locations", {})
+  const labels = Store.Value("media-labels", {})
+  let options = prefs.Get(),
+    directory = "",
+    worker = null,
+    details = new Map(),
+    total = 0,
+    counts = {},
+    label = "",
+    partial = [],
+    queryTimer = null,
+    pathRequest = 0
+  let hints = null,
+    look = null,
+    playAfter = -1,
+    resolved = -1
+  let native = null,
+    preview = "",
+    video = null,
+    opened = false,
+    scanning = false
+  const absolute = (p) => (p.startsWith("/") ? p : root + "/" + p)
+  const localPath = (p) => (p.startsWith(root + "/") ? p.slice(root.length + 1) : p)
+  const tagsFor = (p) => labels.Get()[absolute(p)] || []
+  const touch = (update) => {
+    options = { ...options, ...update }
+    prefs.Set(options)
+  }
+  const remember = (dir) => {
+    const recent = [dir, ...options.recent.filter((p) => p !== dir)].slice(0, 12)
+    touch({ recent })
+    locations.Set({ ...locations.Get(), [root]: dir })
+  }
+  function changeFolder(dir) {
+    if (!safe(dir) || !dir.startsWith("/")) return
+    directory = dir
+    remember(dir)
+    resetView()
+    refresh()
+  }
+  function resetView() {
+    hints = null
+    tab = "Library"
+    limit = 50
+    label = ""
+    filter.SetText("")
+    redraw()
+  }
+  async function pickFolder() {
+    const before = root
+    const dir = await Workspace.PickDirectoryAsync({ title: "Choose a media folder" })
+    if (dir && before === root) changeFolder(dir)
+  }
+  function goUp() {
+    changeFolder(directory.slice(0, directory.lastIndexOf("/")) || "/")
+  }
+  async function menu(anchorKey, items) {
+    return ctx.services.Menu.OpenAsync({ anchorKey, items, align: "start" })
+  }
+  async function places() {
+    const entries = [
+      root,
+      "~/Music",
+      "~/Downloads",
+      "~/Desktop",
+      "~/Movies",
+      "~/Pictures",
+      ...options.recent.filter((p) => p !== root),
+    ]
+    const id = await menu(
+      "Places",
+      entries.map((p, i) => ({ id: "d" + i, title: i === 0 ? "Project · " + p : p })),
+    )
+    if (!id) return
+    const dir = entries[Number(id.slice(1))]
+    if (dir.startsWith("~/") && worker)
+      worker.Write(JSON.stringify({ path: dir, id: ++pathRequest }) + "\n")
+    else changeFolder(dir)
+  }
+  async function tagFile(path) {
+    const target = absolute(path)
+    const result = await ctx.services.Dialog.PromptAsync({
+      title: "Tags for " + name(path),
+      body: "Separate tags with commas. Leave blank to remove them.",
+      initial: tagsFor(path).join(", "),
+      placeholder: "master, review, drums",
+    })
+    if (typeof result !== "string") return
+    const tags = []
+    for (const t of result.split(",")) {
+      const word = t.trim().toLowerCase()
+      if (word && !tags.includes(word)) tags.push(word)
+    }
+    const all = { ...labels.Get() }
+    if (tags.length) all[target] = tags
+    else delete all[target]
+    labels.Set(all)
+    if (label && !availableTags().includes(label)) label = ""
+    search()
+  }
+  function availableTags() {
+    const all = labels.Get(),
+      list = []
+    for (const p of Object.keys(all)) for (const t of all[p]) if (!list.includes(t)) list.push(t)
+    return list.sort()
+  }
+  async function tagFilter() {
+    const values = availableTags()
+    if (!values.length) return Toast.Error("No tags yet", "Right-click a file and choose Edit tags.")
+    const id = await menu("Tags", [
+      { id: "all", title: "All tags" },
+      ...values.map((v, i) => ({ id: "t" + i, title: v })),
+    ])
+    if (id) {
+      label = id === "all" ? "" : values[Number(id.slice(1))]
+      limit = 50
+      search()
+    }
+  }
+  function typeFilter(kind) {
+    let types =
+      kind === "All"
+        ? []
+        : options.types.includes(kind)
+          ? options.types.filter((t) => t !== kind)
+          : [...options.types, kind]
+    if (types.length === Object.keys(groups).length) types = []
+    touch({ types, ext: "" })
+    limit = 50
+    search()
+  }
+  async function formatFilter() {
+    const list = Object.keys(formats)
+      .filter((ext) => !options.types.length || options.types.includes(formats[ext]))
+      .sort()
+    const id = await menu("Format", [
+      { id: "any", title: "All formats" },
+      ...list.map((ext) => ({ id: ext, title: ext.toUpperCase() })),
+    ])
+    if (id) {
+      touch({ ext: id === "any" ? "" : id })
+      limit = 50
+      search()
+    }
+  }
+  async function sortBy() {
+    const order = await menu(
+      "Sort",
+      ["Newest", "Name", "Folder", "Largest"].map((t) => ({ id: t, title: t })),
+    )
+    if (order) {
+      touch({ order })
+      limit = 50
+      search()
+    }
+  }
+  function search() {
+    if (queryTimer != null) {
+      task.cancel(queryTimer)
+      queryTimer = null
+    }
+    if (worker && tab === "Library") {
+      const prefix = directory === "/" ? "/" : directory + "/"
+      const tags = {},
+        all = labels.Get()
+      for (const p of Object.keys(all)) if (p.startsWith(prefix)) tags[p.slice(prefix.length)] = all[p]
+      ++scan
+      partial = []
+      const text = filter.Text().trim()
+      worker.Write(
+        JSON.stringify({
+          id: scan,
+          text,
+          hints,
+          types: options.types,
+          ext: options.ext,
+          label,
+          tags,
+          order: options.order,
+          limit,
+        }) + "\n",
+      )
+    }
+    redraw()
+  }
+  function handlePacket(text) {
+    if (!text.trim()) return
+    let packet
+    try {
+      packet = JSON.parse(text)
+    } catch {
+      message = "Couldn’t read this result. Try a smaller folder."
+      redraw()
+      return
+    }
+    if (packet.ready) {
+      search()
+      return
+    }
+    if (packet.path) {
+      if (packet.id !== pathRequest) return
+      const [p, dir, file] = packet.path
+      if (dir) changeFolder(p)
+      else if (file && supported(p)) replace([localPath(p)], 0)
+      else Toast.Error("File or folder unavailable", p)
+      return
+    }
+    if (packet.id !== scan) return
+    if (packet.items) {
+      for (const item of packet.items) partial.push(item)
+      return
+    }
+    const prefix = directory === "/" ? "/" : directory + "/"
+    tracks = []
+    details = new Map()
+    for (const [rel, date, size] of partial) {
+      const path = localPath(prefix + rel)
+      if (supported(path)) {
+        tracks.push(path)
+        details.set(path, date + "  ·  " + friendlySize(size))
+      }
+    }
+    partial = []
+    total = packet.total
+    if (packet.done) resolved = scan
+    if (packet.done && playAfter === scan && tab === "Library") {
+      playAfter = -1
+      if (tracks.length) select(tracks, 0)
+    }
+    counts = packet.counts
+    scanning = !packet.done
+    message = packet.errors ? packet.errors + " folders or files inaccessible" : ""
+    redraw()
+  }
+  async function submit() {
+    const input = clean(filter.Text())
+    if (worker && (input.startsWith("/") || input.startsWith("~/") || input.startsWith("file:///"))) {
+      worker.Write(JSON.stringify({ path: input, id: ++pathRequest }) + "\n")
+      return
+    }
+    if (queryTimer != null) search()
+    if (worker && tab === "Library" && resolved !== scan) {
+      playAfter = scan
+      return
+    }
+    const paths = matches()
+    if (paths.length) select(paths, 0)
+  }
+  function disposeSearch() {
+    ++scan
+    ++pathRequest
+    if (queryTimer != null) {
+      task.cancel(queryTimer)
+      queryTimer = null
+    }
+    const old = worker
+    worker = null
+    if (old) old.Kill()
+  }
+  async function refresh() {
+    disposeSearch()
+    total = 0
+    tracks = []
+    details = new Map()
+    counts = {}
+    message = ""
+    scanning = true
+    if (ctx.services.Process && directory.startsWith("/")) {
+      try {
+        const proc = ctx.services.Process.Spawn({
+          program: "/usr/bin/python3",
+          args: ["-I", "-u", "-c", bridge.indexer, JSON.stringify([directory, options.depth, formats])],
+          keepStdin: true,
+        })
+        worker = proc
+        proc.Output.Connect((stream, text) => {
+          if (proc === worker && stream === "stdout")
+            for (const line of text.split("\n")) handlePacket(line)
+        })
+        proc.Exited.Connect(() => {
+          if (proc !== worker) return
+          worker = null
+          void workspaceSearch()
+        })
+        redraw()
+        return
+      } catch {
+        worker = null
+      }
+    }
+    await workspaceSearch()
+  }
+  async function workspaceSearch() {
+    const id = ++scan
+    try {
+      const paths = await Workspace.SearchFilesAsync(".mp3", { limit: 5000 })
+      if (id !== scan) return
+      tracks = paths.filter(mp3).sort()
+      total = tracks.length
+      message = "Local helper unavailable. Showing workspace MP3s."
+    } catch {
+      if (id === scan) message = "Search failed. Use Open file."
+    }
+    if (id === scan) {
+      scanning = false
+      redraw()
+    }
+  }
+  function select(paths, i) {
+    if (tab === "Queue") return start(i)
+    if (kindOf(paths[i]) === "Images" && active()) return quick(paths[i])
+    const kind = kindOf(paths[i])
+    const list = paths.filter((p) => kindOf(p) === kind)
+    replace(list, list.indexOf(paths[i]))
+  }
+  async function choose() {
+    const before = root
+    const files = await Workspace.PickFileAsync({
+      title: "Open media",
+      multiple: true,
+      extensions: Object.keys(formats),
+    })
+    if (!files || !files.length || before !== root) return
+    const paths = files.map(localPath)
+    if (!paths.every(supported))
+      return Toast.Error("Choose media files", "Select audio, video, images or MIDI.")
+    replace(paths, 0)
+  }
+  function header() {
+    const path = directory || root
+    return ui.col({ w: "full", gap: 6 }, [
+      ui.row({ w: "full", align: "center", gap: 4, wrap: true }, [
+        button("Choose folder", pickFolder, "primary"),
+        button("Open file", choose, "outline"),
+        button("Places", places),
+        button("Up", goUp),
+        button("Refresh", () => {
+          tab = "Library"
+          refresh()
+        }),
+      ]),
+      ui.row({ w: "full", align: "center", gap: 6 }, [
+        ui.box(
+          {
+            grow: 1,
+            minW: 0,
+            role: "button",
+            label: "Change folder path",
+            help: path,
+            onPress: async () => {
+              const p = await ctx.services.Dialog.PromptAsync({
+                title: "Go to folder or file",
+                initial: path,
+              })
+              if (p) {
+                filter.SetText(p)
+                await submit()
+              }
+            },
+          },
+          [line(path, 12, "text-interactive", "medium")],
+        ),
+        button(directory === root ? "Project root" : "Back to project", () => changeFolder(root)),
+      ]),
+      ...(hints
+        ? [
+            ui.row({ align: "center", gap: 5, wrap: true }, [
+              line(
+                hints.names.length || hints.takes.length
+                  ? "Possible message matches"
+                  : "Possible matches by shared words",
+              ),
+              ...hints.takes.slice(0, 6).map((t) =>
+                button(t.toUpperCase(), () => {
+                  filter.SetText(t)
+                  search()
+                }),
+              ),
+              button("Exit matches", () => {
+                resetView()
+                search()
+              }),
+            ]),
+          ]
+        : []),
+      ui.field({
+        key: "filter",
+        editor: filter,
+        placeholder: "Find media or paste a path and press Return",
+        label: "Find media",
+        clearable: filter.Text() !== "",
+        w: "full",
+        h: 34,
+        onSubmit: () => void submit(),
+      }),
+      ui.row({ w: "full", gap: 3, align: "center", wrap: true }, [
+        ...["All", ...Object.keys(groups)].map((t) =>
+          button(
+            t,
+            () => typeFilter(t),
+            (t === "All" ? !options.types.length : options.types.includes(t)) ? "contrast" : "ghost",
+          ),
+        ),
+        button(
+          options.depth ? "✓ Subfolders" : "This folder only",
+          () => {
+            touch({ depth: !options.depth })
+            tab = "Library"
+            refresh()
+          },
+          "outline",
+        ),
+      ]),
+      ui.row({ w: "full", gap: 3, align: "center", wrap: true }, [
+        button("Format", formatFilter, options.ext ? "contrast" : "ghost"),
+        ...(options.ext ? [line(options.ext.toUpperCase())] : []),
+        button("Tags", tagFilter, label ? "contrast" : "ghost"),
+        ...(label ? [line("#" + label)] : []),
+        button("Sort", sortBy),
+        line(options.order),
+        button("Reset", () => {
+          touch({ types: [], ext: "", depth: true, order: "Newest" })
+          resetView()
+          refresh()
+        }),
+      ]),
+    ])
+  }
+  function closeMedia() {
+    if (look) {
+      look.Kill()
+      look = null
+    }
+    const old = native
+    native = null
+    if (old) old.Kill()
+    if (video != null) {
+      ctx.services.Video.Release(video)
+      video = null
+    }
+    preview = ""
+  }
+  function complete(id, ok) {
+    if (id !== generation) return
+    if (ok && repeat === "One") return start(index)
+    if (ok && (index + 1 < queue.length || repeat === "All")) return start((index + 1) % queue.length)
+    release()
+    state = ok ? "Finished" : "Couldn’t play. Right-click for Quick Look."
+    redraw()
+  }
+  function quick(path) {
+    if (!supported(path)) return
+    if (look) look.Kill()
+    const proc = ctx.services.Process.Spawn({
+      program: "/usr/bin/qlmanage",
+      args: ["-p", absolute(path)],
+    })
+    look = proc
+    proc.Exited.Connect(() => {
+      if (look === proc) {
+        look = null
+        if (state === "Quick Look") {
+          state = "Stopped"
+          redraw()
+        }
+      }
+    })
+  }
+  function nativeAudio(path, id) {
+    const proc = ctx.services.Process.Spawn({
+      program: "/usr/bin/swift",
+      args: ["-e", bridge.audio],
+      env: { MAESTRO_FILE: absolute(path), MAESTRO_VOLUME: String(gain) },
+      keepStdin: true,
+    })
+    native = proc
+    proc.Output.Connect((stream, text) => {
+      if (proc !== native || id !== generation || stream !== "stdout") return
+      for (const raw of text.split("\n")) {
+        const fields = raw.trim().split(" ")
+        if (fields[0] === "duration") {
+          duration = Number(fields[1])
+          state = "Playing"
+        }
+        if (fields[0] === "time") time = Number(fields[1])
+      }
+      changed.Fire()
+    })
+    proc.Exited.Connect((result) => {
+      if (proc !== native || id !== generation) return
+      native = null
+      complete(id, result.code === 0)
+    })
+  }
+  function watchVideo(id) {
+    if (id !== generation || video == null) return
+    const v = ctx.services.Video.State(video)
+    if (v.status === "failed" || v.status === "ended") return complete(id, v.status === "ended")
+    duration = v.duration
+    time = v.time
+    if (v.playing) state = "Playing"
+    changed.Fire()
+    timer = task.delay(0.4, () => watchVideo(id))
+  }
+  async function showMedia(path, id) {
+    const kind = kindOf(path)
+    const outside = path.startsWith("/")
+    if (kind === "Images") {
+      if (outside) {
+        const out = await ctx.services.Process.RunAsync({
+          program: "/usr/bin/python3",
+          args: ["-I", "-c", bridge.thumbnail, absolute(path)],
+          timeout: 12,
+        })
+        if (id !== generation) return
+        if (out.ok && out.stdout.trim()) preview = "data:image/jpeg;base64," + out.stdout.trim()
+      } else cover = ctx.services.Images.LoadWorkspace(path, { maxSize: 1280 })
+      state = cover != null || preview ? "Preview" : "Use Quick Look"
+      redraw()
+      return
+    }
+    if (kind === "Video" && !outside) {
+      video = ctx.services.Video.Open(path, { playing: true, muted: false, volume: gain })
+      if (video == null) return complete(id, false)
+      redraw()
+      watchVideo(id)
+      return
+    }
+    if (kind !== "Audio") {
+      state = "Quick Look"
+      quick(path)
+      redraw()
+      return
+    }
+    nativeAudio(path, id)
+  }
   filter.Changed.Connect(() => {
     limit = 50
-    redraw()
+    if (queryTimer != null) task.cancel(queryTimer)
+    if (worker && tab === "Library") {
+      ++scan
+      queryTimer = task.delay(0.09, () => {
+        queryTimer = null
+        search()
+      })
+    } else redraw()
   })
 
   function halt() {
@@ -135,6 +731,7 @@ module.exports = plugin.defineWindow((ctx) => {
     Audio.Stop()
   }
   function release() {
+    closeMedia()
     halt()
     if (cover != null) ctx.services.Images.Release(cover)
     cover = null
@@ -176,7 +773,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function start(i) {
-    if (i < 0 || i >= queue.length || !mp3(queue[i])) return
+    if (i < 0 || i >= queue.length || !supported(queue[i])) return
     release()
     index = i
     const path = current(),
@@ -185,6 +782,18 @@ module.exports = plugin.defineWindow((ctx) => {
     state = "Loading"
     save()
     try {
+      if (
+        path.startsWith("/") ||
+        kindOf(path) !== "Audio" ||
+        (extension(path) !== "mp3" && ctx.services.Process)
+      ) {
+        try {
+          await showMedia(path, id)
+        } catch {
+          complete(id, false)
+        }
+        return
+      }
       const bytes = await Workspace.ReadBytesAsync(path)
       if (id !== generation) return
       if (bytes) media = analyse(bytes)
@@ -201,6 +810,15 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function toggle() {
+    if (native || video != null) {
+      const pause = state === "Playing"
+      if (native) native.Write((pause ? "pause" : "resume") + "\n")
+      else if (pause) ctx.services.Video.Pause(video)
+      else ctx.services.Video.Play(video)
+      state = pause ? "Paused" : "Playing"
+      changed.Fire()
+      return
+    }
     if (!active()) return start(index)
     if (state === "Playing") {
       if (media) halt()
@@ -223,6 +841,13 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function seek(seconds) {
+    if (native || video != null) {
+      time = Math.max(0, Math.min(duration, seconds))
+      if (native) native.Write("seek " + time + "\n")
+      else ctx.services.Video.Seek(video, time)
+      changed.Fire()
+      return
+    }
     if (!media) return
     halt()
     time = Math.max(0, Math.min(seconds, duration - 0.15))
@@ -234,6 +859,8 @@ module.exports = plugin.defineWindow((ctx) => {
     gain = Math.max(0, Math.min(1, value))
     if (gain) lastGain = gain
     if (state === "Playing" && media) seek(time)
+    if (native) native.Write("volume " + gain + "\n")
+    if (video != null) ctx.services.Video.SetVolume(video, gain)
     volume.Set(gain)
     changed.Fire()
   }
@@ -262,43 +889,6 @@ module.exports = plugin.defineWindow((ctx) => {
     save()
   }
 
-  async function choose() {
-    const before = root
-    try {
-      const files = await Workspace.PickFileAsync({
-        title: "Choose workspace MP3s",
-        extensions: ["mp3"],
-        multiple: true,
-      })
-      if (!files || !files.length || root !== before) return
-      const paths = files.map((file) => Workspace.Relative(file, root))
-      if (!paths.every(mp3))
-        return Toast.Error(
-          "Choose workspace MP3s",
-          "Open the folder containing your music as an OpenCode project.",
-        )
-      replace(paths, 0)
-    } catch (error) {
-      Toast.Error("Couldn’t open files", String(error))
-    }
-  }
-
-  async function refresh() {
-    const id = ++scan
-    message = "Finding MP3s…"
-    redraw()
-    try {
-      const paths = await Workspace.SearchFilesAsync(".mp3", { limit: 5000 })
-      if (id !== scan) return
-      tracks = paths.filter(mp3).sort()
-      message = paths.length >= 5000 ? "Index limited to 5,000 results" : ""
-    } catch (error) {
-      if (id !== scan) return
-      message = "Search failed. Try Refresh."
-    }
-    redraw()
-  }
-
   function stop() {
     release()
     redraw()
@@ -320,10 +910,10 @@ module.exports = plugin.defineWindow((ctx) => {
   const soft = "#b8bcc6"
   const white = "#ffffff"
   function reveal(path) {
-    if (mp3(path)) System.Reveal(root + "/" + path)
+    if (supported(path)) System.Reveal(absolute(path))
   }
   function trackMenu(path) {
-    if (!mp3(path)) return undefined
+    if (!supported(path)) return undefined
     const directory = root
     return async ({ x = 0, y = 0 }) => {
       const action = await ctx.services.Menu.OpenAsync({
@@ -333,11 +923,19 @@ module.exports = plugin.defineWindow((ctx) => {
         items: [
           { id: "reveal", title: "Show in Finder" },
           { id: "copy", title: "Copy File Path" },
+          { id: "folder", title: "Browse containing folder" },
+          { id: "tag", title: "Edit tags…" },
+          { id: "quick", title: "Quick Look" },
+          { id: "queue", title: "Add to queue" },
         ],
       })
       if (directory !== root) return
       if (action === "reveal") reveal(path)
-      if (action === "copy") System.CopyText(directory + "/" + path)
+      if (action === "copy") System.CopyText(absolute(path))
+      if (action === "folder") changeFolder(folder(absolute(path)))
+      if (action === "tag") void tagFile(path)
+      if (action === "quick") quick(path)
+      if (action === "queue") add(path)
     }
   }
   /** @param {Color} color @param {FontWeight} weight */
@@ -418,12 +1016,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const narrow = width < 350
     const size = artSize || (narrow ? 52 : 74)
     const artwork =
-      cover != null
-        ? ui.image({ image: cover, w: size, h: size, radius: 7, fit: "cover" })
-        : disc(path || "", size)
+      video != null
+        ? ui.video({ video, w: size, h: size })
+        : preview
+          ? ui.image({ src: preview, w: size, h: size, fit: "contain" })
+          : cover != null
+            ? ui.image({ image: cover, w: size, h: size, radius: 7, fit: "contain" })
+            : disc(path || "", size)
     const sections = [
       ui.row({ w: "full", align: "center", justify: "between" }, [
-        line(narrow ? "MAESTRO" : "MAESTRO   /   MUSIC", 11, orange, "medium"),
+        line(narrow ? "MAESTRO" : "MAESTRO   /   MEDIA", 11, orange, "medium"),
         ...(path ? [control("Show in Finder", "Finder", () => reveal(path), false, 65)] : []),
         control("Stop music", "■  Stop", stop, false, 76),
       ]),
@@ -447,7 +1049,7 @@ module.exports = plugin.defineWindow((ctx) => {
           ...(!artSize ? [artwork] : []),
           ui.col({ grow: 1, minW: 0, gap: 4 }, [
             line(path ? state + "   ·   " + (index + 1) + " / " + queue.length : "Ready", 11, soft),
-            line(path ? title(path) : "Choose a track", narrow ? 15 : 18, white, "medium"),
+            line(path ? title(path) : "Choose a file", narrow ? 15 : 18, white, "medium"),
             line(path ? folder(path) : name(root), 12, soft),
           ]),
           ...(path
@@ -476,7 +1078,7 @@ module.exports = plugin.defineWindow((ctx) => {
           playing ? "Ⅱ" : "▶",
           () => {
             if (path) toggle()
-            else if (matches().length) replace(matches(), 0)
+            else if (matches().length) select(matches(), 0)
             else void choose()
           },
           true,
@@ -507,6 +1109,23 @@ module.exports = plugin.defineWindow((ctx) => {
         ),
       ]),
     ]
+    if (
+      path &&
+      (kindOf(path) === "Images" ||
+        kindOf(path) === "MIDI" ||
+        (kindOf(path) === "Video" && path.startsWith("/")))
+    ) {
+      sections.splice(
+        -3,
+        3,
+        ui.row({ align: "center", gap: 5, wrap: true }, [
+          button("Previous", previous),
+          button("Quick Look", () => quick(path), "primary"),
+          button("Next", next),
+          button("Edit tags", () => tagFile(path)),
+        ]),
+      )
+    }
     if (fallback) sections.push(line("Basic playback · Volume applies on next play", 11, soft))
     if (queue[index + 1] && !narrow)
       sections.push(
@@ -523,14 +1142,21 @@ module.exports = plugin.defineWindow((ctx) => {
     const q = filter.Text().trim().toLowerCase()
     if (tab === "Queue") return queue
     const source = tab === "Liked" ? likes : tab === "Recent" ? recent : tracks
-    return source.filter((p) => p.toLowerCase().includes(q))
+    if (worker && tab === "Library") return tracks
+    return source.filter(
+      (p) =>
+        (!options.types.length || options.types.includes(kindOf(p))) &&
+        (!options.ext || extension(p) === options.ext) &&
+        (!label || tagsFor(p).includes(label)) &&
+        q.split(" ").every((w) => (p + " " + tagsFor(p).join(" ")).toLowerCase().includes(w)),
+    )
   }
   function browse() {
     const paths = matches()
     const queued = tab === "Queue"
     const rows = paths.slice(0, limit).map((path, i) => {
       const selected = queued ? index === i : current() === path
-      const label = "Play " + path
+      const label = (kindOf(path) === "Images" || kindOf(path) === "MIDI" ? "Preview " : "Play ") + path
       return ui.frame(
         {
           direction: "row",
@@ -557,14 +1183,19 @@ module.exports = plugin.defineWindow((ctx) => {
               gap: 9,
               py: 5,
               radius: 5,
-              onPress: () => (queued ? start(i) : replace(paths, i)),
+              onPress: () => select(paths, i),
             },
             [
               ui.box({ w: 25, center: true }, [
                 line(selected ? "▶" : String(i + 1), 11, selected ? "text-interactive" : "text-weak"),
               ]),
               ui.col({ grow: 1, minW: 0, gap: 3 }, [
-                line(title(path), 13, "text-strong", "medium"),
+                line(name(path), 13, "text-strong", "medium"),
+                line(
+                  (details.get(path) || "") +
+                    (tagsFor(path).length ? "   #" + tagsFor(path).join(" #") : ""),
+                  11,
+                ),
                 line(folder(path), 11, selected ? "text-base" : "text-weak"),
               ]),
             ],
@@ -591,11 +1222,11 @@ module.exports = plugin.defineWindow((ctx) => {
         ],
       )
     })
-    if (paths.length > limit)
+    if (paths.length > limit || (tab === "Library" && total > limit))
       rows.push(
         button("Show more", () => {
           limit += 50
-          redraw()
+          search()
         }),
       )
     if (!paths.length)
@@ -607,7 +1238,11 @@ module.exports = plugin.defineWindow((ctx) => {
               ? "Tap a heart to save a track."
               : tab === "Recent"
                 ? "Tracks you play appear here."
-                : "No matches. Try Open MP3.",
+                : scanning
+                  ? "Searching…"
+                  : hints
+                    ? "No matches. Exit matches to see recent files."
+                    : "No matches. Try Reset or choose another folder.",
           12,
         ),
       )
@@ -615,32 +1250,32 @@ module.exports = plugin.defineWindow((ctx) => {
       button(
         t,
         () => {
+          hints = null
           tab = t
           limit = 50
           filter.SetText("")
-          redraw()
+          search()
         },
         tab === t ? "contrast" : "ghost",
       ),
     )
     return ui.col({ w: "full", minH: 0, grow: 1, gap: 6 }, [
       ui.row({ gap: 2, w: "full", wrap: true }, tabs),
-      ...(!queued
-        ? [
-            ui.field({
-              key: "filter",
-              editor: filter,
-              placeholder: "Search files and folders",
-              label: "Search music",
-              clearable: true,
-              w: "full",
-              h: 32,
-            }),
-          ]
-        : []),
       ui.row({ align: "center", w: "full", wrap: true, gap: 3 }, [
-        line(paths.length + (paths.length === 1 ? " track" : " tracks")),
-        ...(paths.length ? [button("Shuffle", () => replace(mix(paths), 0))] : []),
+        line(
+          tab === "Library" && worker
+            ? (scanning ? "Scanning · " : "") + total + " files"
+            : paths.length + (paths.length === 1 ? " track" : " tracks"),
+        ),
+        ...(paths.length
+          ? [
+              button("Shuffle shown", () => {
+                const list = mix(paths)
+                if (queued) replace(list, 0)
+                else select(list, 0)
+              }),
+            ]
+          : []),
         ...(queued
           ? [
               button("Clear", () => {
@@ -650,35 +1285,73 @@ module.exports = plugin.defineWindow((ctx) => {
                 save()
               }),
             ]
-          : [button("Open MP3", choose), button("Refresh", refresh)]),
+          : []),
       ]),
       ...(message && tab === "Library" ? [line(message)] : []),
       ui.col({ key: "tracks-" + tab + filter.Text(), w: "full", grow: 1, minH: 0, scrollY: true }, rows),
     ])
   }
 
+  let pendingMatch = null
+  function launchSearch() {
+    if (!opened) return
+    if (pendingMatch && Sessions.Routed()?.id === pendingMatch.session) {
+      const match = pendingMatch.match
+      touch({ types: [], ext: "", depth: true, order: "Newest" })
+      directory = root
+      resetView()
+      if (match.names.length || match.takes.length || match.words.length > 1) hints = match
+      else Toast.Error("No filenames or take labels", "Showing newest project media.")
+    }
+    pendingMatch = null
+    refresh()
+  }
+  ctx.AddMenuItem({
+    menu: "session.message",
+    id: "find-media",
+    title: "Find media from this message",
+    run(_, context) {
+      if (!context || !context.text) return
+      pendingMatch = { match: messageHints(context.text), session: context.sessionId }
+      Layout.OpenPanel("player", { sessionId: context.sessionId, mode: "select" })
+      if (opened)
+        task.defer(() => {
+          if (pendingMatch) launchSearch()
+        })
+    },
+  })
   ctx.AddPanel({
     id: "player",
     title: "Player",
-    description: "Maestro Music Player",
+    description: "Maestro Media Player",
     order: 36,
-    onClose: stop,
+    onClose: () => {
+      pendingMatch = null
+      opened = false
+      disposeSearch()
+      stop()
+    },
     render(view, props) {
-      if (root !== props.directory) {
+      if (root !== props.directory || !opened) {
+        opened = true
+        disposeSearch()
         release()
         ++scan
         root = props.directory
+        hints = null
+        directory = locations.Get()[root] || root
+        label = ""
         storage = Store.Value("music-" + root, { queue: [], index: -1, likes: [], recent: [] })
         const data = storage.Get()
-        queue = data.queue.filter(mp3)
+        queue = data.queue.filter(supported)
         index = queue.length ? Math.max(0, Math.min(data.index, queue.length - 1)) : -1
-        likes = data.likes.filter(mp3)
-        recent = data.recent.filter(mp3)
+        likes = data.likes.filter(supported)
+        recent = data.recent.filter(supported)
         tracks = []
         tab = "Library"
         limit = 50
         filter.SetText("")
-        task.defer(refresh)
+        task.defer(launchSearch)
       }
       const width = props.width || 360
       const wide = width >= 720 && props.height >= 520
@@ -690,10 +1363,7 @@ module.exports = plugin.defineWindow((ctx) => {
         () => deck(deckWidth, size),
       )
       const list = ui.col({ grow: 1, minW: 0, minH: 0, gap: 8 }, [
-        ui.row({ gap: 6, w: "full" }, [
-          line("Workspace", 11),
-          line(name(root), 11, "text-strong", "medium"),
-        ]),
+        ...(wide ? [header()] : []),
         view.Memo("music", root + ":" + library.Version(), browse),
       ])
       if (wide)
@@ -701,7 +1371,7 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.col({ w: deckWidth, h: "full", scrollY: true }, [player]),
           ui.col({ grow: 1, minW: 0, h: "full" }, [list]),
         ])
-      return ui.col({ w: "full", h: "full", pad: 9, gap: 9 }, [player, list])
+      return ui.col({ w: "full", h: "full", pad: 9, gap: 9 }, [header(), list, player])
     },
   })
   ctx.AddCommand({
@@ -714,7 +1384,27 @@ module.exports = plugin.defineWindow((ctx) => {
     requiresSession: true,
     run() {
       const session = Sessions.Routed()
-      if (session) Layout.OpenPanel("player", { sessionId: session.id, mode: "select" })
+      if (session) {
+        Layout.OpenPanel("player", { sessionId: session.id, mode: "select" })
+        task.delay(0.12, () => {
+          filter.Focus()
+          filter.SelectAll()
+        })
+      }
+    },
+  })
+  ctx.AddCommand({
+    id: "folder",
+    title: "Choose media folder",
+    group: "Player",
+    slash: { name: "mediafolder" },
+    requiresSession: true,
+    run() {
+      const session = Sessions.Routed()
+      if (session) {
+        Layout.OpenPanel("player", { sessionId: session.id, mode: "select" })
+        task.delay(0.15, pickFolder)
+      }
     },
   })
   ctx.AddCommand({
